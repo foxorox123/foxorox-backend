@@ -37,7 +37,17 @@ allowed_prices = frozenset(filter(None, (item.strip() for item in os.environ["BA
 if not allowed_prices or any(not item.startswith("price_") for item in allowed_prices):
     raise RuntimeError("Set BASIC_PRICE_IDS to the Basic Stripe price identifiers.")
 
-basic_three_day_price = "price_1UkIeXJ4fqnNjw0FxQjafCJX"
+basic_three_day_prices = frozenset({
+    "price_1UkIeXJ4fqnNjw0FxQjafCJX",
+    "price_1UkRB3J4fqnNjw0FCaa6FsnF",
+})
+allowed_prices |= basic_three_day_prices
+forex_price = "price_1RwgJMJ4fqnNjw0FyDI9GsiC"
+forex_members = (
+    ("EURUSD=X", "EUR/USD"), ("JPY=X", "USD/JPY"), ("GBPUSD=X", "GBP/USD"),
+    ("AUDUSD=X", "AUD/USD"), ("CHF=X", "USD/CHF"), ("NZDUSD=X", "NZD/USD"),
+    ("CAD=X", "USD/CAD"),
+)
 premium_three_day_price = os.getenv("PREMIUM_THREE_DAY_PRICE_ID", "").strip()
 upgrade_configuration = os.getenv("STRIPE_UPGRADE_PORTAL_CONFIGURATION", "").strip()
 web_origins = [origin.strip() for origin in os.environ["FOXOROX_WEB_ORIGIN"].split(",")]
@@ -79,6 +89,8 @@ if portal_product and not upgrade_configuration:
 
 # Current Global checkout prices and the legacy Premium desktop entitlements.
 premium_prices = frozenset({
+    "price_1UkQPwJ4fqnNjw0F5zZQpq7I",
+    "price_1UkRBPJ4fqnNjw0FktQow9w2",
     "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
     "price_1Ria1PJ4fqnNjw0FxoFy0z6Q",
     "price_1RY0pYQvveS6IpXvhyJQEk4Y",
@@ -88,6 +100,7 @@ premium_constituents = json.loads(
     Path(__file__).with_name("premium_constituents.json").read_text(encoding="utf-8")
 )
 premium_market_hours = {
+    "forex": (ZoneInfo("Europe/London"), time(0)),
     "dax40": (ZoneInfo("Europe/Berlin"), time(17, 45)),
     "wig20": (ZoneInfo("Europe/Warsaw"), time(17, 30)),
     "cac40": (ZoneInfo("Europe/Paris"), time(17, 45)),
@@ -145,7 +158,7 @@ class AnalysisRequest(ModelSettings):
 
 
 class IndexRequest(ModelSettings):
-    index: Literal["sp500", "nasdaq100", "dax40", "wig20", "cac40", "ftse100", "nikkei225"]
+    index: Literal["sp500", "nasdaq100", "dax40", "wig20", "cac40", "ftse100", "nikkei225", "forex"]
 
 
 index_sources = {
@@ -156,6 +169,8 @@ index_sources = {
 
 @lru_cache(maxsize=4)
 def index_members(index, day):
+    if index == "forex":
+        return forex_members
     if index in premium_constituents:
         return tuple((symbol, name) for name, symbol in premium_constituents[index].items())
     page, symbol_column, name_column, minimum = index_sources[index]
@@ -195,18 +210,21 @@ def active_subscriptions(email):
 
 
 def analyzer_plan(email: str = Depends(verified_email)):
-    basic = False
+    plans = set()
     try:
         for _, subscription in active_subscriptions(email):
             prices = {item.price.id for item in subscription["items"].data}
             if prices & premium_prices:
-                return "premium"
-            basic = basic or bool(prices & allowed_prices)
+                plans.add("premium")
+            if prices & allowed_prices:
+                plans.add("basic")
+            if forex_price in prices:
+                plans.add("forex")
     except stripe.StripeError:
         raise HTTPException(503, "Subscription check unavailable. Try again.")
-    if basic:
-        return "basic"
-    raise HTTPException(403, "An active Basic or Premium subscription is required.")
+    if plans:
+        return plans
+    raise HTTPException(403, "An active Foxorox subscription is required.")
 
 
 @app.post("/upgrade-plan")
@@ -223,7 +241,7 @@ def upgrade_plan(request: IncomingRequest, email: str = Depends(verified_email))
             items = subscription["items"].data
             if any(item.price.id in premium_prices for item in items):
                 raise HTTPException(409, "Your account already has an active Premium plan.")
-            if len(items) == 1 and items[0].price.id == basic_three_day_price:
+            if len(items) == 1 and items[0].price.id in basic_three_day_prices:
                 eligible.append((customer, subscription.id, items[0]))
         if len(eligible) != 1:
             raise HTTPException(409, "An account with exactly one active Basic 3-Day subscription is required.")
@@ -256,14 +274,19 @@ def health():
 
 def analyze_symbol(symbol, inputs):
     try:
-        history = yf.Ticker(symbol).history(period="300d", interval="1d", timeout=12, raise_errors=True)
+        period = "365d" if getattr(inputs, "index", None) == "forex" else "300d"
+        history = yf.Ticker(symbol).history(period=period, interval="1d", timeout=12, raise_errors=True)
     except Exception:
         raise HTTPException(503, "Market data unavailable. Try again.")
     if history.empty:
         raise HTTPException(422, "No market data for this symbol.")
     timezone, cutoff = premium_market_hours.get(getattr(inputs, "index", None), (market_timezone, daily_data_cutoff))
     now = datetime.now(timezone)
-    if now.time() < cutoff:
+    if getattr(inputs, "index", None) == "forex":
+        # Yahoo spot FX daily bars are timestamped by the vendor's exchange timezone.
+        market_date = now.astimezone(history.index.tz).date() if history.index.tz else now.date()
+        history = history[history.index.date < market_date]
+    elif now.time() < cutoff:
         history = history[history.index.date < now.date()]
     try:
         result = analyze_history(
@@ -275,8 +298,10 @@ def analyze_symbol(symbol, inputs):
     return {"symbol": symbol, "direction": inputs.direction, "threshold": inputs.threshold, **result}
 
 
-@app.post("/analyze", dependencies=[Depends(analyzer_plan)])
-def analyze(inputs: AnalysisRequest):
+@app.post("/analyze")
+def analyze(inputs: AnalysisRequest, plans: set[str] = Depends(analyzer_plan)):
+    if not plans & {"basic", "premium"}:
+        raise HTTPException(403, "This analysis requires an active Basic or Premium subscription.")
     symbol = inputs.symbol.strip().upper()
     if symbol not in symbols:
         raise HTTPException(400, "Select a supported symbol.")
@@ -326,12 +351,19 @@ async def compute_index(scan, inputs):
 
 
 @app.post("/analyze-index")
-async def analyze_index(inputs: IndexRequest, plan: str = Depends(analyzer_plan)):
-    if inputs.index in premium_constituents and plan != "premium":
-        raise HTTPException(403, "This index requires an active Foxorox Premium (Global) subscription.")
+async def analyze_index(inputs: IndexRequest, plans: set[str] = Depends(analyzer_plan)):
+    if inputs.index == "forex":
+        if "forex" not in plans:
+            raise HTTPException(403, "This scan requires an active Forex Monthly subscription.")
+    elif inputs.index in premium_constituents:
+        if "premium" not in plans:
+            raise HTTPException(403, "This index requires an active Foxorox Premium (Global) subscription.")
+    elif not plans & {"basic", "premium"}:
+        raise HTTPException(403, "This index requires an active Basic or Premium subscription.")
 
     timezone, cutoff = premium_market_hours.get(inputs.index, (market_timezone, daily_data_cutoff))
-    version = market_data_version(datetime.now(timezone), cutoff)
+    now = datetime.now(timezone)
+    version = now.date() if inputs.index == "forex" else market_data_version(now, cutoff)
     key = (version, inputs.index, inputs.direction, inputs.threshold, inputs.iterations,
            inputs.depth, inputs.learning_rate)
     for cached_key, cached in list(index_scans.items()):
