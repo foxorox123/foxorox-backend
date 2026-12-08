@@ -44,20 +44,13 @@ app.post("/create-checkout-session", async (req, res) => {
   if (!Object.hasOwn(priceIds, plan) || !email)
     return res.status(400).json({ error: "Missing plan or email" });
 
-  const isThreeDayPlan = ["basic_three_day", "premium_three_day"].includes(plan);
-  const cancel_url = isThreeDayPlan
-    ? "https://foxorox.com/processing"
-    : "https://foxorox-frontend.vercel.app/plans";
-
   try {
     const session = await stripe.checkout.sessions.create({
       line_items: [{ price: priceIds[plan], quantity: 1 }],
       mode: "subscription",
       customer_email: email,
-      success_url: isThreeDayPlan
-        ? "https://foxorox.com/processing?session_id={CHECKOUT_SESSION_ID}"
-        : "https://foxorox-frontend.vercel.app/dashboard",
-      cancel_url
+      success_url: "https://foxorox.com/processing?session_id={CHECKOUT_SESSION_ID}",
+      cancel_url: "https://foxorox.com/processing"
     });
 
     res.json({ session_id: session.id, url: session.url });
