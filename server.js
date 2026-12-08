@@ -30,6 +30,7 @@ app.use(
 app.use(bodyParser.json());
 
 const priceIds = {
+  basic_three_day: "price_1UkIeXJ4fqnNjw0FxQjafCJX",
   basic_monthly: "price_1RiZxFJ4fqnNjw0F5z3SCLsX",
   basic_yearly: "price_1RiZz3J4fqnNjw0FDoBDFnUb",
   global_monthly: "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
@@ -42,14 +43,19 @@ app.post("/create-checkout-session", async (req, res) => {
   if (!plan || !email)
     return res.status(400).json({ error: "Missing plan or email" });
 
-  const cancel_url = "https://foxorox-frontend.vercel.app/plans";
+  const isThreeDayPlan = plan === "basic_three_day";
+  const cancel_url = isThreeDayPlan
+    ? "https://foxorox.com/processing"
+    : "https://foxorox-frontend.vercel.app/plans";
 
   try {
     const session = await stripe.checkout.sessions.create({
       line_items: [{ price: priceIds[plan], quantity: 1 }],
       mode: "subscription",
       customer_email: email,
-      success_url: "https://foxorox-frontend.vercel.app/dashboard",
+      success_url: isThreeDayPlan
+        ? "https://foxorox.com/processing?session_id={CHECKOUT_SESSION_ID}"
+        : "https://foxorox-frontend.vercel.app/dashboard",
       cancel_url
     });
 
@@ -154,6 +160,7 @@ app.get("/download/:type", async (req, res) => {
 
     // Historyczne ID (zostawione jak było)
     const allowedBasic = [
+      priceIds.basic_three_day,
       "price_1RXdZUQvveS6IpXvhLVrxK4B",
       "price_1RY3QnQvveS6IpXvZF5cQfW2"
     ];
