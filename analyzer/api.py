@@ -4,6 +4,7 @@ import logging
 import os
 from functools import lru_cache
 from io import StringIO
+from pathlib import Path
 from time import monotonic, time as clock
 from urllib.request import Request, urlopen
 from datetime import datetime, time, timedelta
@@ -36,7 +37,25 @@ allowed_prices = frozenset(filter(None, (item.strip() for item in os.environ["BA
 if not allowed_prices or any(not item.startswith("price_") for item in allowed_prices):
     raise RuntimeError("Set BASIC_PRICE_IDS to the Basic Stripe price identifiers.")
 
-app = FastAPI(title="Foxorox Basic Analyzer")
+# Current Global checkout prices and the legacy Premium desktop entitlements.
+premium_prices = frozenset({
+    "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
+    "price_1Ria1PJ4fqnNjw0FxoFy0z6Q",
+    "price_1RY0pYQvveS6IpXvhyJQEk4Y",
+    "price_1RY0cLQvveS6IpXvdkA3BN2D",
+})
+premium_constituents = json.loads(
+    Path(__file__).with_name("premium_constituents.json").read_text(encoding="utf-8")
+)
+premium_market_hours = {
+    "dax40": (ZoneInfo("Europe/Berlin"), time(17, 45)),
+    "wig20": (ZoneInfo("Europe/Warsaw"), time(17, 30)),
+    "cac40": (ZoneInfo("Europe/Paris"), time(17, 45)),
+    "ftse100": (ZoneInfo("Europe/London"), time(16, 45)),
+    "nikkei225": (ZoneInfo("Asia/Tokyo"), time(15, 45)),
+}
+
+app = FastAPI(title="Foxorox Analyzer")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in os.environ["FOXOROX_WEB_ORIGIN"].split(",")],
@@ -86,7 +105,7 @@ class AnalysisRequest(ModelSettings):
 
 
 class IndexRequest(ModelSettings):
-    index: Literal["sp500", "nasdaq100"]
+    index: Literal["sp500", "nasdaq100", "dax40", "wig20", "cac40", "ftse100", "nikkei225"]
 
 
 index_sources = {
@@ -97,6 +116,8 @@ index_sources = {
 
 @lru_cache(maxsize=4)
 def index_members(index, day):
+    if index in premium_constituents:
+        return tuple((symbol, name) for name, symbol in premium_constituents[index].items())
     page, symbol_column, name_column, minimum = index_sources[index]
     request = Request(f"https://en.wikipedia.org/wiki/{page}", headers={"User-Agent": "Foxorox Market Analyzer (https://foxorox.com)"})
     with urlopen(request, timeout=12) as response:
@@ -112,7 +133,7 @@ def index_members(index, day):
     raise ValueError("Incomplete index membership list.")
 
 
-def require_basic_user(credential: HTTPAuthorizationCredentials = Depends(bearer)):
+def analyzer_plan(credential: HTTPAuthorizationCredentials = Depends(bearer)):
     try:
         user = auth.verify_id_token(credential.credentials, app=firebase_app)
     except (ValueError, auth.InvalidIdTokenError):
@@ -120,6 +141,7 @@ def require_basic_user(credential: HTTPAuthorizationCredentials = Depends(bearer
     if not user.get("email_verified") or not user.get("email"):
         raise HTTPException(403, "A verified email is required.")
 
+    basic = False
     try:
         customers = stripe_client.v1.customers.list({"email": user["email"], "limit": 20})
         for customer in customers.auto_paging_iter():
@@ -127,11 +149,15 @@ def require_basic_user(credential: HTTPAuthorizationCredentials = Depends(bearer
                 {"customer": customer.id, "status": "active", "limit": 20}
             )
             for subscription in subscriptions.auto_paging_iter():
-                if any(item.price.id in allowed_prices for item in subscription["items"].data):
-                    return
+                prices = {item.price.id for item in subscription["items"].data}
+                if prices & premium_prices:
+                    return "premium"
+                basic = basic or bool(prices & allowed_prices)
     except stripe.StripeError:
         raise HTTPException(503, "Subscription check unavailable. Try again.")
-    raise HTTPException(403, "An active Basic subscription is required.")
+    if basic:
+        return "basic"
+    raise HTTPException(403, "An active Basic or Premium subscription is required.")
 
 
 @app.get("/health")
@@ -146,8 +172,9 @@ def analyze_symbol(symbol, inputs):
         raise HTTPException(503, "Market data unavailable. Try again.")
     if history.empty:
         raise HTTPException(422, "No market data for this symbol.")
-    now = datetime.now(market_timezone)
-    if now.time() < daily_data_cutoff:
+    timezone, cutoff = premium_market_hours.get(getattr(inputs, "index", None), (market_timezone, daily_data_cutoff))
+    now = datetime.now(timezone)
+    if now.time() < cutoff:
         history = history[history.index.date < now.date()]
     try:
         result = analyze_history(
@@ -159,7 +186,7 @@ def analyze_symbol(symbol, inputs):
     return {"symbol": symbol, "direction": inputs.direction, "threshold": inputs.threshold, **result}
 
 
-@app.post("/analyze", dependencies=[Depends(require_basic_user)])
+@app.post("/analyze", dependencies=[Depends(analyzer_plan)])
 def analyze(inputs: AnalysisRequest):
     symbol = inputs.symbol.strip().upper()
     if symbol not in symbols:
@@ -172,9 +199,9 @@ def analyze(inputs: AnalysisRequest):
         compute_slots.release()
 
 
-def market_data_version(now):
+def market_data_version(now, cutoff=daily_data_cutoff):
     day = now.date()
-    if now.time() < daily_data_cutoff:
+    if now.time() < cutoff:
         day -= timedelta(days=1)
     while day.weekday() >= 5:
         day -= timedelta(days=1)
@@ -209,12 +236,17 @@ async def compute_index(scan, inputs):
         compute_slots.release()
 
 
-@app.post("/analyze-index", dependencies=[Depends(require_basic_user)])
-async def analyze_index(inputs: IndexRequest):
-    version = market_data_version(datetime.now(market_timezone))
-    key = (version, *inputs.model_dump().values())
+@app.post("/analyze-index")
+async def analyze_index(inputs: IndexRequest, plan: str = Depends(analyzer_plan)):
+    if inputs.index in premium_constituents and plan != "premium":
+        raise HTTPException(403, "This index requires an active Foxorox Premium (Global) subscription.")
+
+    timezone, cutoff = premium_market_hours.get(inputs.index, (market_timezone, daily_data_cutoff))
+    version = market_data_version(datetime.now(timezone), cutoff)
+    key = (version, inputs.index, inputs.direction, inputs.threshold, inputs.iterations,
+           inputs.depth, inputs.learning_rate)
     for cached_key, cached in list(index_scans.items()):
-        if cached.task.done() and (cached_key[0] != version or cached.expires_at <= monotonic()):
+        if cached.task.done() and ((cached_key[1] == inputs.index and cached_key[0] != version) or cached.expires_at <= monotonic()):
             del index_scans[cached_key]
 
     scan = index_scans.get(key)
