@@ -44,7 +44,8 @@ function installXAuth(app, auth, db, env = process.env) {
         response_type: "code", client_id: X_CLIENT_ID, redirect_uri: X_CALLBACK_URL,
         scope: "tweet.read users.read", state,
         code_challenge: digest(verifier), code_challenge_method: "S256",
-      });
+      }).toString().replace(/\+/g, "%20");
+      console.info("X OAuth start:", mode);
       return res.json({ url: url.href });
     } catch {
       return res.sendStatus(503);
@@ -53,7 +54,8 @@ function installXAuth(app, auth, db, env = process.env) {
 
   app.get("/auth/x/callback", async (req, res) => {
     res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
-    const { state, code } = req.query;
+    const { state, code, error } = req.query;
+    console.info("X OAuth callback:", error ? "provider rejected" : code ? "code received" : "missing code");
     if (!isNonce(state)) return res.redirect(303, `${FRONTEND}/login?x_error=failed`);
     const ref = flows.doc(state);
     let flow;
@@ -66,7 +68,7 @@ function installXAuth(app, auth, db, env = process.env) {
         return data;
       });
       if (!flow || typeof code !== "string" || code.length > 512) {
-        return res.redirect(303, `${returnTo()}?x_error=failed`);
+        return res.redirect(303, `${returnTo()}?x_error=${error === "access_denied" ? "denied" : "failed"}`);
       }
       const basic = Buffer.from(`${X_CLIENT_ID}:${X_CLIENT_SECRET}`).toString("base64");
       const tokenResponse = await fetch("https://api.x.com/2/oauth2/token", {
@@ -78,17 +80,24 @@ function installXAuth(app, auth, db, env = process.env) {
         }),
         signal: AbortSignal.timeout(10000),
       });
-      if (!tokenResponse.ok) throw new Error("X token exchange failed");
+      if (!tokenResponse.ok) {
+        console.info("X OAuth token exchange status:", tokenResponse.status);
+        throw new Error("X token exchange failed");
+      }
       const { access_token: accessToken } = await tokenResponse.json();
       if (typeof accessToken !== "string" || !accessToken) throw new Error("X token missing");
       const response = await fetch("https://api.x.com/2/users/me", {
         headers: { Authorization: `Bearer ${accessToken}` },
         signal: AbortSignal.timeout(10000),
       });
-      if (!response.ok) throw new Error("X user lookup failed");
+      if (!response.ok) {
+        console.info("X OAuth account lookup status:", response.status);
+        throw new Error("X user lookup failed");
+      }
       const { data } = await response.json();
       if (typeof data?.id !== "string" || !/^\d{1,32}$/.test(data.id)) throw new Error("X user ID invalid");
       await ref.update({ subject: data.id, verifier: null, status: "ready" });
+      console.info("X OAuth callback complete:", flow.mode);
       return res.redirect(303, `${returnTo()}?x_flow=${state}`);
     } catch {
       if (flow) await ref.delete().catch(() => {});
