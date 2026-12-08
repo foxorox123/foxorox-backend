@@ -32,13 +32,26 @@ def analyze_history(history, threshold, iterations, depth, learning_rate, direct
         model.fit(bars.iloc[:-1], labels)
         return round(float(model.predict_proba(bars.iloc[[-1]])[0, 1]) * 100, 2)
 
+    prices = bars[["Open", "High", "Low", "Close"]].copy()
+    prices["SMA5"] = prices["Close"].rolling(5).mean()
+    prices["SMA21"] = prices["Close"].rolling(21).mean()
+
     return {
         "asOf": bars.index[-1].date().isoformat(),
         "lastClose": float(bars["Close"].iloc[-1]),
         "gapProbability": probability(gap > threshold / 100),
         "candleProbability": probability(candle),
         "chart": [
-            {"date": timestamp.date().isoformat(), "close": float(close)}
-            for timestamp, close in bars["Close"].tail(150).items()
+            {
+                "date": timestamp.date().isoformat(),
+                "open": float(open_price),
+                "high": float(high),
+                "low": float(low),
+                "close": float(close),
+                "sma5": None if pd.isna(sma5) else float(sma5),
+                "sma21": None if pd.isna(sma21) else float(sma21),
+            }
+            for timestamp, open_price, high, low, close, sma5, sma21
+            in prices.tail(150).itertuples()
         ],
     }
