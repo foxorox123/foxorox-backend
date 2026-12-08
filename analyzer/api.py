@@ -44,6 +44,38 @@ web_origins = [origin.strip() for origin in os.environ["FOXOROX_WEB_ORIGIN"].spl
 portal_key = os.getenv("STRIPE_PORTAL_SECRET_KEY")
 portal_client = stripe.StripeClient(portal_key, max_network_retries=0) if portal_key else stripe_client
 
+
+def provision_upgrade_portal(product):
+    if not portal_key or not premium_three_day_price:
+        raise RuntimeError("Missing Stripe portal provisioning settings.")
+    configuration = portal_client.v1.billing_portal.configurations.create(
+        {
+            "metadata": {"foxorox_flow": "basic-to-premium-three-day"},
+            "features": {
+                "subscription_update": {
+                    "enabled": True,
+                    "default_allowed_updates": ["price"],
+                    "proration_behavior": "always_invoice",
+                    "products": [{"product": product, "prices": [premium_three_day_price]}],
+                },
+            },
+        },
+        options={"idempotency_key": f"foxorox-three-day-upgrade-v1-{premium_three_day_price}"},
+    )
+    logging.getLogger("uvicorn.error").info("Foxorox portal configuration: %s", configuration.id)
+    return configuration.id
+
+
+portal_product = os.getenv("STRIPE_UPGRADE_PROVISION_PRODUCT", "").strip()
+if portal_product and not upgrade_configuration:
+    try:
+        upgrade_configuration = provision_upgrade_portal(portal_product)
+    except stripe.StripeError as exc:
+        logging.getLogger("uvicorn.error").error(
+            "Foxorox portal provisioning failed: %s (%s)", type(exc).__name__, exc.code
+        )
+
+
 # Current Global checkout prices and the legacy Premium desktop entitlements.
 premium_prices = frozenset({
     "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
