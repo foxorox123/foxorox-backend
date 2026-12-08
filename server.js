@@ -24,10 +24,11 @@ app.use(
       "https://www.foxorox.com"
     ],
     methods: ["GET", "POST"],
-    allowedHeaders: ["Content-Type"]
+    allowedHeaders: ["Content-Type", "Authorization"]
   })
 );
 app.use(bodyParser.json());
+require("./x-auth").installXAuth(app, admin.auth(), firestore);
 
 const priceIds = {
   basic_three_day: "price_1UkRB3J4fqnNjw0FCaa6FsnF",
