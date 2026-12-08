@@ -17,7 +17,7 @@ import firebase_admin
 import pandas as pd
 import stripe
 import yfinance as yf
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request as IncomingRequest
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,13 +37,20 @@ allowed_prices = frozenset(filter(None, (item.strip() for item in os.environ["BA
 if not allowed_prices or any(not item.startswith("price_") for item in allowed_prices):
     raise RuntimeError("Set BASIC_PRICE_IDS to the Basic Stripe price identifiers.")
 
+basic_three_day_price = "price_1UkIeXJ4fqnNjw0FxQjafCJX"
+premium_three_day_price = os.getenv("PREMIUM_THREE_DAY_PRICE_ID", "").strip()
+upgrade_configuration = os.getenv("STRIPE_UPGRADE_PORTAL_CONFIGURATION", "").strip()
+web_origins = [origin.strip() for origin in os.environ["FOXOROX_WEB_ORIGIN"].split(",")]
+portal_key = os.getenv("STRIPE_PORTAL_SECRET_KEY")
+portal_client = stripe.StripeClient(portal_key, max_network_retries=0) if portal_key else stripe_client
+
 # Current Global checkout prices and the legacy Premium desktop entitlements.
 premium_prices = frozenset({
     "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
     "price_1Ria1PJ4fqnNjw0FxoFy0z6Q",
     "price_1RY0pYQvveS6IpXvhyJQEk4Y",
     "price_1RY0cLQvveS6IpXvdkA3BN2D",
-})
+}) | ({premium_three_day_price} if premium_three_day_price else set())
 premium_constituents = json.loads(
     Path(__file__).with_name("premium_constituents.json").read_text(encoding="utf-8")
 )
@@ -58,7 +65,7 @@ premium_market_hours = {
 app = FastAPI(title="Foxorox Analyzer")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.environ["FOXOROX_WEB_ORIGIN"].split(",")],
+    allow_origins=web_origins,
     allow_methods=["POST", "GET"],
     allow_headers=["Authorization", "Content-Type"],
 )
@@ -133,7 +140,7 @@ def index_members(index, day):
     raise ValueError("Incomplete index membership list.")
 
 
-def analyzer_plan(credential: HTTPAuthorizationCredentials = Depends(bearer)):
+def verified_email(credential: HTTPAuthorizationCredentials = Depends(bearer)):
     try:
         user = auth.verify_id_token(credential.credentials, app=firebase_app)
     except (ValueError, auth.InvalidIdTokenError):
@@ -141,23 +148,72 @@ def analyzer_plan(credential: HTTPAuthorizationCredentials = Depends(bearer)):
     if not user.get("email_verified") or not user.get("email"):
         raise HTTPException(403, "A verified email is required.")
 
+    return user["email"]
+
+
+def active_subscriptions(email):
+    customers = stripe_client.v1.customers.list({"email": email, "limit": 20})
+    for customer in customers.auto_paging_iter():
+        subscriptions = stripe_client.v1.subscriptions.list(
+            {"customer": customer.id, "status": "active", "limit": 20}
+        )
+        for subscription in subscriptions.auto_paging_iter():
+            yield customer.id, subscription
+
+
+def analyzer_plan(email: str = Depends(verified_email)):
     basic = False
     try:
-        customers = stripe_client.v1.customers.list({"email": user["email"], "limit": 20})
-        for customer in customers.auto_paging_iter():
-            subscriptions = stripe_client.v1.subscriptions.list(
-                {"customer": customer.id, "status": "active", "limit": 20}
-            )
-            for subscription in subscriptions.auto_paging_iter():
-                prices = {item.price.id for item in subscription["items"].data}
-                if prices & premium_prices:
-                    return "premium"
-                basic = basic or bool(prices & allowed_prices)
+        for _, subscription in active_subscriptions(email):
+            prices = {item.price.id for item in subscription["items"].data}
+            if prices & premium_prices:
+                return "premium"
+            basic = basic or bool(prices & allowed_prices)
     except stripe.StripeError:
         raise HTTPException(503, "Subscription check unavailable. Try again.")
     if basic:
         return "basic"
     raise HTTPException(403, "An active Basic or Premium subscription is required.")
+
+
+@app.post("/upgrade-plan")
+def upgrade_plan(request: IncomingRequest, email: str = Depends(verified_email)):
+    origin = request.headers.get("origin")
+    if origin not in web_origins:
+        raise HTTPException(403, "Open the upgrade from the Foxorox dashboard.")
+    if not premium_three_day_price or not upgrade_configuration:
+        raise HTTPException(503, "Plan upgrades are not available yet.")
+
+    try:
+        eligible = []
+        for customer, subscription in active_subscriptions(email):
+            items = subscription["items"].data
+            if any(item.price.id in premium_prices for item in items):
+                raise HTTPException(409, "Your account already has an active Premium plan.")
+            if len(items) == 1 and items[0].price.id == basic_three_day_price:
+                eligible.append((customer, subscription.id, items[0]))
+        if len(eligible) != 1:
+            raise HTTPException(409, "An account with exactly one active Basic 3-Day subscription is required.")
+
+        customer, subscription, item = eligible[0]
+        dashboard = f"{origin}/dashboard#analyze"
+        session = portal_client.v1.billing_portal.sessions.create({
+            "customer": customer,
+            "configuration": upgrade_configuration,
+            "return_url": dashboard,
+            "flow_data": {
+                "type": "subscription_update_confirm",
+                "after_completion": {"type": "redirect", "redirect": {"return_url": dashboard}},
+                "subscription_update_confirm": {
+                    "subscription": subscription,
+                    "items": [{"id": item.id, "price": premium_three_day_price, "quantity": item.quantity or 1}],
+                },
+            },
+        })
+        return {"url": session.url}
+    except stripe.StripeError:
+        logger.exception("Could not create Stripe upgrade session")
+        raise HTTPException(503, "Could not open Stripe to change your plan. Try again.")
 
 
 @app.get("/health")
