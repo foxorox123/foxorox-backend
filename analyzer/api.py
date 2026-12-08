@@ -17,7 +17,7 @@ import firebase_admin
 import pandas as pd
 import stripe
 import yfinance as yf
-from fastapi import Depends, FastAPI, HTTPException, Request as IncomingRequest
+from fastapi import Depends, FastAPI, HTTPException, Request as IncomingRequest, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -209,22 +209,50 @@ def active_subscriptions(email):
             yield customer.id, subscription
 
 
-def analyzer_plan(email: str = Depends(verified_email)):
-    plans = set()
+def active_price_ids(email):
     try:
-        for _, subscription in active_subscriptions(email):
-            prices = {item.price.id for item in subscription["items"].data}
-            if prices & premium_prices:
-                plans.add("premium")
-            if prices & allowed_prices:
-                plans.add("basic")
-            if forex_price in prices:
-                plans.add("forex")
+        return {
+            item.price.id
+            for _, subscription in active_subscriptions(email)
+            for item in subscription["items"].data
+        }
     except stripe.StripeError:
         raise HTTPException(503, "Subscription check unavailable. Try again.")
+
+
+def analyzer_plan(email: str = Depends(verified_email)):
+    prices = active_price_ids(email)
+    plans = set()
+    if prices & premium_prices:
+        plans.add("premium")
+    if prices & allowed_prices:
+        plans.add("basic")
+    if forex_price in prices:
+        plans.add("forex")
     if plans:
         return plans
     raise HTTPException(403, "An active Foxorox subscription is required.")
+
+
+@app.get("/my-plans")
+def my_plans(response: Response, email: str = Depends(verified_email)):
+    response.headers["Cache-Control"] = "private, no-store"
+    prices = active_price_ids(email)
+    labels = [
+        ("Basic 3-Day", basic_three_day_prices),
+        ("Basic Monthly", {"price_1RiZxFJ4fqnNjw0F5z3SCLsX"}),
+        ("Basic Yearly", {"price_1RiZz3J4fqnNjw0FDoBDFnUb"}),
+        ("Premium 3-Day", {"price_1UkQPwJ4fqnNjw0F5zZQpq7I", "price_1UkRBPJ4fqnNjw0FktQow9w2"}),
+        ("Global Monthly", {"price_1Ria0DJ4fqnNjw0Fiy21BPEq"}),
+        ("Global Yearly", {"price_1Ria1PJ4fqnNjw0FxoFy0z6Q"}),
+        ("Forex Monthly", {forex_price}),
+    ]
+    listed_prices = set().union(*(ids for _, ids in labels))
+    if prices & (allowed_prices - listed_prices):
+        labels.append(("Basic", allowed_prices - listed_prices))
+    if prices & (premium_prices - listed_prices):
+        labels.append(("Premium (Global)", premium_prices - listed_prices))
+    return {"plans": [label for label, ids in labels if prices & ids]}
 
 
 @app.post("/upgrade-plan")
