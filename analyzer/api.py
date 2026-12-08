@@ -1,13 +1,16 @@
+import asyncio
 import json
+import logging
 import os
 from functools import lru_cache
 from io import StringIO
-from time import time as clock
+from time import monotonic, time as clock
 from urllib.request import Request, urlopen
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from threading import BoundedSemaphore
 from zoneinfo import ZoneInfo
 from typing import Literal
+from dataclasses import dataclass, field
 
 import firebase_admin
 import pandas as pd
@@ -42,6 +45,26 @@ app.add_middleware(
 )
 bearer = HTTPBearer()
 compute_slots = BoundedSemaphore(1)
+logger = logging.getLogger(__name__)
+market_timezone = ZoneInfo("America/New_York")
+daily_data_cutoff = time(16, 15)
+max_cached_scans = 4
+
+
+@dataclass
+class IndexScan:
+    lines: list[str] = field(default_factory=list)
+    updated: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task | None = None
+    expires_at: float = 0
+
+    def append(self, line: str):
+        self.lines.append(line)
+        self.updated.set()
+        self.updated = asyncio.Event()
+
+
+index_scans: dict[tuple, IndexScan] = {}
 
 # First release uses a curated set of US stocks.
 symbols = {
@@ -123,8 +146,8 @@ def analyze_symbol(symbol, inputs):
         raise HTTPException(503, "Market data unavailable. Try again.")
     if history.empty:
         raise HTTPException(422, "No market data for this symbol.")
-    now = datetime.now(ZoneInfo("America/New_York"))
-    if now.time() < time(16, 15):
+    now = datetime.now(market_timezone)
+    if now.time() < daily_data_cutoff:
         history = history[history.index.date < now.date()]
     try:
         result = analyze_history(
@@ -149,29 +172,74 @@ def analyze(inputs: AnalysisRequest):
         compute_slots.release()
 
 
+def market_data_version(now):
+    day = now.date()
+    if now.time() < daily_data_cutoff:
+        day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+async def compute_index(scan, inputs):
+    incomplete = False
+    try:
+        try:
+            members = await run_in_threadpool(index_members, inputs.index, int(clock() // 86400))
+        except Exception:
+            logger.exception("Could not load index members")
+            raise RuntimeError("Index members unavailable. Try again.")
+        scan.append(json.dumps({"total": len(members)}) + "\n")
+        for symbol, company in members:
+            try:
+                result = await run_in_threadpool(analyze_symbol, symbol, inputs)
+                line = json.dumps({"company": company, **result}, allow_nan=False)
+            except Exception as exc:
+                incomplete = True
+                if not isinstance(exc, HTTPException):
+                    logger.exception("Analysis failed for %s", symbol)
+                detail = exc.detail if isinstance(exc, HTTPException) else "Analysis unavailable."
+                line = json.dumps({"company": company, "symbol": symbol, "error": detail})
+            scan.append(line + "\n")
+        scan.append('{"complete":true}\n')
+        scan.expires_at = monotonic() + (300 if incomplete else 86400)
+    except Exception as exc:
+        scan.append(json.dumps({"scanError": str(exc)}) + "\n")
+    finally:
+        compute_slots.release()
+
+
 @app.post("/analyze-index", dependencies=[Depends(require_basic_user)])
 async def analyze_index(inputs: IndexRequest):
-    if not compute_slots.acquire(blocking=False):
-        raise HTTPException(429, "Analysis is busy. Try again shortly.")
-    try:
-        members = await run_in_threadpool(index_members, inputs.index, int(clock() // 86400))
-    except BaseException as exc:
-        compute_slots.release()
-        if isinstance(exc, Exception):
-            raise HTTPException(503, "Index members unavailable. Try again.") from exc
-        raise
+    version = market_data_version(datetime.now(market_timezone))
+    key = (version, *inputs.model_dump().values())
+    for cached_key, cached in list(index_scans.items()):
+        if cached.task.done() and (cached_key[0] != version or cached.expires_at <= monotonic()):
+            del index_scans[cached_key]
+
+    scan = index_scans.get(key)
+    if scan is None:
+        if not compute_slots.acquire(blocking=False):
+            raise HTTPException(429, "Another index scan is running. Please try again shortly.")
+        if len(index_scans) >= max_cached_scans:
+            del index_scans[next(iter(index_scans))]
+        scan = IndexScan()
+        index_scans[key] = scan
+        scan.task = asyncio.create_task(compute_index(scan, inputs))
 
     async def stream():
-        try:
-            yield json.dumps({"total": len(members)}) + "\n"
-            for symbol, company in members:
-                try:
-                    result = await run_in_threadpool(analyze_symbol, symbol, inputs)
-                except HTTPException as exc:
-                    result = {"symbol": symbol, "error": exc.detail}
-                yield json.dumps({"company": company, **result}, allow_nan=False) + "\n"
-            yield '{"complete":true}\n'
-        finally:
-            compute_slots.release()
+        position = 0
+        while True:
+            pending = scan.lines[position:]
+            if pending:
+                position += len(pending)
+                yield "".join(pending)
+                continue
+            if scan.task.done():
+                return
+            try:
+                await asyncio.wait_for(scan.updated.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                yield '{"heartbeat":true}\n'
 
     return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
