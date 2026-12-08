@@ -40,9 +40,11 @@ const priceIds = {
 };
 
 app.post("/create-checkout-session", async (req, res) => {
-  const { plan, email } = req.body;
+  const { plan, email, pricingVersion } = req.body;
   if (!Object.hasOwn(priceIds, plan) || !email)
     return res.status(400).json({ error: "Missing plan or email" });
+  if (["basic_three_day", "premium_three_day"].includes(plan) && pricingVersion !== "three-day-v2")
+    return res.status(409).json({ error: "Pricing has changed. Open the latest Plans page and try again." });
 
   try {
     const session = await stripe.checkout.sessions.create({
