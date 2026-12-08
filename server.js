@@ -4,52 +4,57 @@ const bodyParser = require("body-parser");
 require("dotenv").config();
 const admin = require("firebase-admin");
 
-// ✅ Poprawny import secret file (Render wrzuca go do /etc/secrets/)
-const serviceAccount = require("/etc/secrets/foxorox-firebase-firebase-adminsdk-fbsvc-07b574d2d6.json");
+const testKey = process.env.STRIPE_SECRET_KEY || "";
+const frontendUrl = new URL(process.env.SANDBOX_FRONTEND_URL);
+const firebaseProjectId = process.env.SANDBOX_FIREBASE_PROJECT_ID;
+if (!/^(sk|rk)_test_/.test(testKey)) throw new Error("A Stripe test key is required");
+if (
+  frontendUrl.protocol !== "https:" ||
+  frontendUrl.hostname === "foxorox-frontend.vercel.app" ||
+  /(^|\.)foxorox\.com$/i.test(frontendUrl.hostname)
+) throw new Error("A separate HTTPS sandbox frontend is required");
+if (!firebaseProjectId || firebaseProjectId === "foxorox-firebase") {
+  throw new Error("A separate Firebase sandbox project is required");
+}
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount)
-});
+const serviceAccount = require("/etc/secrets/firebase-sandbox.json");
+if (serviceAccount.project_id !== firebaseProjectId) {
+  throw new Error("Firebase credential does not match the sandbox project");
+}
+
+admin.initializeApp({ projectId: firebaseProjectId, credential: admin.credential.cert(serviceAccount) });
 const firestore = admin.firestore();
-
 const app = express();
-const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-console.log("🔥 Backend STARTED");
+const stripe = require("stripe")(testKey, { timeout: 15000, maxNetworkRetries: 0 });
 
-app.use(
-  cors({
-    origin: [
-      "https://foxorox-frontend.vercel.app",
-      "https://foxorox.com",
-      "https://www.foxorox.com"
-    ],
-    methods: ["GET", "POST"],
-    allowedHeaders: ["Content-Type"]
-  })
-);
+app.use(cors({ origin: frontendUrl.origin, methods: ["GET", "POST"], allowedHeaders: ["Content-Type"] }));
 app.use(bodyParser.json());
 
 const priceIds = {
-  basic_monthly: "price_1RiZxFJ4fqnNjw0F5z3SCLsX",
-  basic_yearly: "price_1RiZz3J4fqnNjw0FDoBDFnUb",
-  global_monthly: "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
-  global_yearly: "price_1Ria1PJ4fqnNjw0FxoFy0z6Q",
-  forex_monthly: "price_1RwgJMJ4fqnNjw0FyDI9GsiC" // 🆕 FOREX
+  basic_monthly: process.env.STRIPE_PRICE_BASIC_MONTHLY,
+  basic_yearly: process.env.STRIPE_PRICE_BASIC_YEARLY,
+  global_monthly: process.env.STRIPE_PRICE_GLOBAL_MONTHLY,
+  global_yearly: process.env.STRIPE_PRICE_GLOBAL_YEARLY,
+  forex_monthly: process.env.STRIPE_PRICE_FOREX_MONTHLY,
 };
+if (Object.values(priceIds).some((id) => !/^price_\w+$/.test(id || "")) ||
+    new Set(Object.values(priceIds)).size !== Object.keys(priceIds).length) {
+  throw new Error("Five distinct Stripe sandbox price IDs are required");
+}
 
 app.post("/create-checkout-session", async (req, res) => {
   const { plan, email } = req.body;
-  if (!plan || !email)
+  if (!Object.hasOwn(priceIds, plan) || !email)
     return res.status(400).json({ error: "Missing plan or email" });
 
-  const cancel_url = "https://foxorox-frontend.vercel.app/plans";
+  const cancel_url = `${frontendUrl.origin}/processing`;
 
   try {
     const session = await stripe.checkout.sessions.create({
       line_items: [{ price: priceIds[plan], quantity: 1 }],
       mode: "subscription",
       customer_email: email,
-      success_url: "https://foxorox-frontend.vercel.app/dashboard",
+      success_url: `${frontendUrl.origin}/processing?session_id={CHECKOUT_SESSION_ID}`,
       cancel_url
     });
 
@@ -61,7 +66,6 @@ app.post("/create-checkout-session", async (req, res) => {
 });
 
 app.post("/check-subscription", async (req, res) => {
-  console.log("Received body:", req.body);
   const { email, device_id } = req.body;
   if (!email || !device_id)
     return res.status(400).json({ error: "Missing email or device_id" });
@@ -116,6 +120,7 @@ app.get("/payment-status", async (req, res) => {
   const sessionId = req.query.session_id;
 
   try {
+    if (!/^cs_test_/.test(sessionId || "")) return res.status(400).json({ error: "Invalid test session" });
     const session = await stripe.checkout.sessions.retrieve(sessionId);
     res.json({ status: session.payment_status });
   } catch (err) {
@@ -127,14 +132,14 @@ app.get("/download/:type", async (req, res) => {
   const { email } = req.query;
   const { type } = req.params;
 
-  const googleDriveFileIds = {
-    basic: "1x5sAdSm2arhCudBlAVv64ChvTIZgjIrR",
-    premium: "1ILwtqwHZLkSuDPQZXD9tJcz3hGpqPJsO",
-    forex: "1Lfus3KFyvhLNbUC9KZwZrC7z9CvBJDI9" // 🆕 FOREX (ID z Google Drive)
+  const downloadPlans = {
+    basic: [priceIds.basic_monthly, priceIds.basic_yearly],
+    premium: [priceIds.global_monthly, priceIds.global_yearly],
+    forex: [priceIds.forex_monthly],
   };
-  const fileId = googleDriveFileIds[type];
-  if (!fileId || !email)
+  if (!Object.hasOwn(downloadPlans, type) || !email) {
     return res.status(400).json({ error: "Invalid request" });
+  }
 
   try {
     const customers = await stripe.customers.list({ email, limit: 1 });
@@ -152,29 +157,10 @@ app.get("/download/:type", async (req, res) => {
 
     const priceId = subscriptions.data[0].items.data[0].price.id;
 
-    // Historyczne ID (zostawione jak było)
-    const allowedBasic = [
-      "price_1RXdZUQvveS6IpXvhLVrxK4B",
-      "price_1RY3QnQvveS6IpXvZF5cQfW2"
-    ];
-    const allowedPremium = [
-      "price_1RY0pYQvveS6IpXvhyJQEk4Y",
-      "price_1RY0cLQvveS6IpXvdkA3BN2D"
-    ];
-    // 🆕 FOREX
-    const allowedForex = [
-      "price_1RwgJMJ4fqnNjw0FyDI9GsiC"
-    ];
-
-    const isAuthorized =
-      (type === "basic" && allowedBasic.includes(priceId)) ||
-      (type === "premium" && allowedPremium.includes(priceId)) ||
-      (type === "forex" && allowedForex.includes(priceId));
-
-    if (!isAuthorized) return res.status(403).json({ error: "Unauthorized" });
-
-    const downloadUrl = `https://drive.google.com/uc?export=download&id=${fileId}`;
-    res.redirect(downloadUrl);
+    if (!downloadPlans[type].includes(priceId)) {
+      return res.status(403).json({ error: "Unauthorized" });
+    }
+    res.attachment(`foxorox-sandbox-${type}.txt`).send(`Foxorox sandbox: ${type} download authorized.\n`);
   } catch (e) {
     console.error("Download error:", e.message);
     res.status(500).json({ error: "Server error" });
