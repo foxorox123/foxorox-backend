@@ -52,6 +52,7 @@ def provision_upgrade_portal(product):
         {
             "metadata": {"foxorox_flow": "basic-to-premium-three-day"},
             "features": {
+                "payment_method_update": {"enabled": True},
                 "subscription_update": {
                     "enabled": True,
                     "default_allowed_updates": ["price"],
@@ -60,7 +61,7 @@ def provision_upgrade_portal(product):
                 },
             },
         },
-        options={"idempotency_key": f"foxorox-three-day-upgrade-v1-{premium_three_day_price}"},
+        options={"idempotency_key": f"foxorox-three-day-upgrade-v2-{premium_three_day_price}"},
     )
     logging.getLogger("uvicorn.error").info("Foxorox portal configuration: %s", configuration.id)
     return configuration.id
