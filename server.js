@@ -28,7 +28,6 @@ app.use(
   })
 );
 app.use(bodyParser.json());
-require("./x-auth").installXAuth(app, admin.auth(), firestore);
 
 const priceIds = {
   basic_three_day: "price_1UkRB3J4fqnNjw0FCaa6FsnF",
