@@ -1,0 +1,7 @@
+catboost>=1.2,<2
+fastapi>=0.115,<1
+firebase-admin>=6,<8
+pandas>=2.2,<3
+stripe>=11,<16
+uvicorn>=0.34,<1
+yfinance>=0.2.54,<2

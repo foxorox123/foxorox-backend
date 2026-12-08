@@ -30,7 +30,8 @@ app.use(
 app.use(bodyParser.json());
 
 const priceIds = {
-  basic_three_day: "price_1UkIeXJ4fqnNjw0FxQjafCJX",
+  basic_three_day: "price_1UkRB3J4fqnNjw0FCaa6FsnF",
+  premium_three_day: "price_1UkRBPJ4fqnNjw0FktQow9w2",
   basic_monthly: "price_1RiZxFJ4fqnNjw0F5z3SCLsX",
   basic_yearly: "price_1RiZz3J4fqnNjw0FDoBDFnUb",
   global_monthly: "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
@@ -39,24 +40,19 @@ const priceIds = {
 };
 
 app.post("/create-checkout-session", async (req, res) => {
-  const { plan, email } = req.body;
-  if (!plan || !email)
+  const { plan, email, pricingVersion } = req.body;
+  if (!Object.hasOwn(priceIds, plan) || !email)
     return res.status(400).json({ error: "Missing plan or email" });
-
-  const isThreeDayPlan = plan === "basic_three_day";
-  const cancel_url = isThreeDayPlan
-    ? "https://foxorox.com/processing"
-    : "https://foxorox-frontend.vercel.app/plans";
+  if (["basic_three_day", "premium_three_day"].includes(plan) && pricingVersion !== "three-day-v2")
+    return res.status(409).json({ error: "Pricing has changed. Open the latest Plans page and try again." });
 
   try {
     const session = await stripe.checkout.sessions.create({
       line_items: [{ price: priceIds[plan], quantity: 1 }],
       mode: "subscription",
       customer_email: email,
-      success_url: isThreeDayPlan
-        ? "https://foxorox.com/processing?session_id={CHECKOUT_SESSION_ID}"
-        : "https://foxorox-frontend.vercel.app/dashboard",
-      cancel_url
+      success_url: "https://foxorox.com/processing?session_id={CHECKOUT_SESSION_ID}",
+      cancel_url: "https://foxorox.com/processing"
     });
 
     res.json({ session_id: session.id, url: session.url });
@@ -109,7 +105,10 @@ app.post("/check-subscription", async (req, res) => {
     const priceId = subscriptions.data[0].items.data[0].price.id;
     const plan =
       Object.entries(priceIds).find(([_, val]) => val === priceId)?.[0] ||
-      "unknown";
+      ({
+        price_1UkIeXJ4fqnNjw0FxQjafCJX: "basic_three_day",
+        price_1UkQPwJ4fqnNjw0F5zZQpq7I: "premium_three_day",
+      })[priceId] || "unknown";
 
     res.json({ active: true, plan });
   } catch (e) {
@@ -161,10 +160,13 @@ app.get("/download/:type", async (req, res) => {
     // Historyczne ID (zostawione jak było)
     const allowedBasic = [
       priceIds.basic_three_day,
+      "price_1UkIeXJ4fqnNjw0FxQjafCJX",
       "price_1RXdZUQvveS6IpXvhLVrxK4B",
       "price_1RY3QnQvveS6IpXvZF5cQfW2"
     ];
     const allowedPremium = [
+      priceIds.premium_three_day,
+      "price_1UkQPwJ4fqnNjw0F5zZQpq7I",
       "price_1RY0pYQvveS6IpXvhyJQEk4Y",
       "price_1RY0cLQvveS6IpXvdkA3BN2D"
     ];

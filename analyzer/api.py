@@ -1,0 +1,398 @@
+import asyncio
+import json
+import logging
+import os
+from functools import lru_cache
+from io import StringIO
+from pathlib import Path
+from time import monotonic, time as clock
+from urllib.request import Request, urlopen
+from datetime import datetime, time, timedelta
+from threading import BoundedSemaphore
+from zoneinfo import ZoneInfo
+from typing import Literal
+from dataclasses import dataclass, field
+
+import firebase_admin
+import pandas as pd
+import stripe
+import yfinance as yf
+from fastapi import Depends, FastAPI, HTTPException, Request as IncomingRequest
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from firebase_admin import auth, credentials
+from pydantic import BaseModel, Field
+
+from model import analyze_history
+
+firebase_app = firebase_admin.initialize_app(
+    credentials.Certificate(os.environ["FIREBASE_ADMIN_FILE"]),
+    {"projectId": os.environ["FIREBASE_PROJECT_ID"]},
+)
+
+stripe_client = stripe.StripeClient(os.environ["STRIPE_SECRET_KEY"], max_network_retries=0)
+allowed_prices = frozenset(filter(None, (item.strip() for item in os.environ["BASIC_PRICE_IDS"].split(","))))
+if not allowed_prices or any(not item.startswith("price_") for item in allowed_prices):
+    raise RuntimeError("Set BASIC_PRICE_IDS to the Basic Stripe price identifiers.")
+
+basic_three_day_prices = frozenset({
+    "price_1UkIeXJ4fqnNjw0FxQjafCJX",
+    "price_1UkRB3J4fqnNjw0FCaa6FsnF",
+})
+allowed_prices |= basic_three_day_prices
+forex_price = "price_1RwgJMJ4fqnNjw0FyDI9GsiC"
+forex_members = (
+    ("EURUSD=X", "EUR/USD"), ("JPY=X", "USD/JPY"), ("GBPUSD=X", "GBP/USD"),
+    ("AUDUSD=X", "AUD/USD"), ("CHF=X", "USD/CHF"), ("NZDUSD=X", "NZD/USD"),
+    ("CAD=X", "USD/CAD"),
+)
+premium_three_day_price = os.getenv("PREMIUM_THREE_DAY_PRICE_ID", "").strip()
+upgrade_configuration = os.getenv("STRIPE_UPGRADE_PORTAL_CONFIGURATION", "").strip()
+web_origins = [origin.strip() for origin in os.environ["FOXOROX_WEB_ORIGIN"].split(",")]
+portal_key = os.getenv("STRIPE_PORTAL_SECRET_KEY")
+portal_client = stripe.StripeClient(portal_key, max_network_retries=0) if portal_key else stripe_client
+
+
+def provision_upgrade_portal(product):
+    if not portal_key or not premium_three_day_price:
+        raise RuntimeError("Missing Stripe portal provisioning settings.")
+    configuration = portal_client.v1.billing_portal.configurations.create(
+        {
+            "metadata": {"foxorox_flow": "basic-to-premium-three-day"},
+            "features": {
+                "payment_method_update": {"enabled": True},
+                "subscription_update": {
+                    "enabled": True,
+                    "default_allowed_updates": ["price"],
+                    "proration_behavior": "always_invoice",
+                    "products": [{"product": product, "prices": [premium_three_day_price]}],
+                },
+            },
+        },
+        options={"idempotency_key": f"foxorox-three-day-upgrade-v2-{premium_three_day_price}"},
+    )
+    logging.getLogger("uvicorn.error").info("Foxorox portal configuration: %s", configuration.id)
+    return configuration.id
+
+
+portal_product = os.getenv("STRIPE_UPGRADE_PROVISION_PRODUCT", "").strip()
+if portal_product and not upgrade_configuration:
+    try:
+        upgrade_configuration = provision_upgrade_portal(portal_product)
+    except stripe.StripeError as exc:
+        logging.getLogger("uvicorn.error").error(
+            "Foxorox portal provisioning failed: %s (%s)", type(exc).__name__, exc.code
+        )
+
+
+# Current Global checkout prices and the legacy Premium desktop entitlements.
+premium_prices = frozenset({
+    "price_1UkQPwJ4fqnNjw0F5zZQpq7I",
+    "price_1UkRBPJ4fqnNjw0FktQow9w2",
+    "price_1Ria0DJ4fqnNjw0Fiy21BPEq",
+    "price_1Ria1PJ4fqnNjw0FxoFy0z6Q",
+    "price_1RY0pYQvveS6IpXvhyJQEk4Y",
+    "price_1RY0cLQvveS6IpXvdkA3BN2D",
+}) | ({premium_three_day_price} if premium_three_day_price else set())
+premium_constituents = json.loads(
+    Path(__file__).with_name("premium_constituents.json").read_text(encoding="utf-8")
+)
+premium_market_hours = {
+    "forex": (ZoneInfo("Europe/London"), time(0)),
+    "dax40": (ZoneInfo("Europe/Berlin"), time(17, 45)),
+    "wig20": (ZoneInfo("Europe/Warsaw"), time(17, 30)),
+    "cac40": (ZoneInfo("Europe/Paris"), time(17, 45)),
+    "ftse100": (ZoneInfo("Europe/London"), time(16, 45)),
+    "nikkei225": (ZoneInfo("Asia/Tokyo"), time(15, 45)),
+}
+
+app = FastAPI(title="Foxorox Analyzer")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=web_origins,
+    allow_methods=["POST", "GET"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+bearer = HTTPBearer()
+compute_slots = BoundedSemaphore(1)
+logger = logging.getLogger(__name__)
+market_timezone = ZoneInfo("America/New_York")
+daily_data_cutoff = time(16, 15)
+max_cached_scans = 4
+
+
+@dataclass
+class IndexScan:
+    lines: list[str] = field(default_factory=list)
+    updated: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task | None = None
+    expires_at: float = 0
+
+    def append(self, line: str):
+        self.lines.append(line)
+        self.updated.set()
+        self.updated = asyncio.Event()
+
+
+index_scans: dict[tuple, IndexScan] = {}
+
+# First release uses a curated set of US stocks.
+symbols = {
+    "AAPL", "AMD", "AMZN", "AVGO", "GOOGL", "META", "MSFT", "NFLX", "NVDA", "TSLA",
+    "ADBE", "COST", "HCA", "JPM", "XOM",
+}
+
+
+class ModelSettings(BaseModel):
+    direction: Literal["bullish", "bearish"] = "bullish"
+    threshold: float = Field(default=1, gt=0, le=30)
+    iterations: int = Field(default=100, ge=10, le=300)
+    depth: int = Field(default=6, ge=2, le=8)
+    learning_rate: float = Field(default=0.08, gt=0, le=0.5)
+
+
+class AnalysisRequest(ModelSettings):
+    symbol: str
+
+
+class IndexRequest(ModelSettings):
+    index: Literal["sp500", "nasdaq100", "dax40", "wig20", "cac40", "ftse100", "nikkei225", "forex"]
+
+
+index_sources = {
+    "sp500": ("List_of_S%26P_500_companies", "Symbol", "Security", 480),
+    "nasdaq100": ("List_of_NASDAQ-100_companies", "Ticker", "Company", 95),
+}
+
+
+@lru_cache(maxsize=4)
+def index_members(index, day):
+    if index == "forex":
+        return forex_members
+    if index in premium_constituents:
+        return tuple((symbol, name) for name, symbol in premium_constituents[index].items())
+    page, symbol_column, name_column, minimum = index_sources[index]
+    request = Request(f"https://en.wikipedia.org/wiki/{page}", headers={"User-Agent": "Foxorox Market Analyzer (https://foxorox.com)"})
+    with urlopen(request, timeout=12) as response:
+        tables = pd.read_html(StringIO(response.read().decode("utf-8")), match=symbol_column)
+    for table in tables:
+        if symbol_column not in table or name_column not in table:
+            continue
+        members = {}
+        for symbol, name in table[[symbol_column, name_column]].dropna().itertuples(index=False, name=None):
+            members[str(symbol).strip().replace(".", "-")] = str(name).strip()
+        if len(members) >= minimum:
+            return tuple(members.items())
+    raise ValueError("Incomplete index membership list.")
+
+
+def verified_email(credential: HTTPAuthorizationCredentials = Depends(bearer)):
+    try:
+        user = auth.verify_id_token(credential.credentials, app=firebase_app)
+    except (ValueError, auth.InvalidIdTokenError):
+        raise HTTPException(401, "Please sign in again.")
+    if not user.get("email_verified") or not user.get("email"):
+        raise HTTPException(403, "A verified email is required.")
+
+    return user["email"]
+
+
+def active_subscriptions(email):
+    customers = stripe_client.v1.customers.list({"email": email, "limit": 20})
+    for customer in customers.auto_paging_iter():
+        subscriptions = stripe_client.v1.subscriptions.list(
+            {"customer": customer.id, "status": "active", "limit": 20}
+        )
+        for subscription in subscriptions.auto_paging_iter():
+            yield customer.id, subscription
+
+
+def analyzer_plan(email: str = Depends(verified_email)):
+    plans = set()
+    try:
+        for _, subscription in active_subscriptions(email):
+            prices = {item.price.id for item in subscription["items"].data}
+            if prices & premium_prices:
+                plans.add("premium")
+            if prices & allowed_prices:
+                plans.add("basic")
+            if forex_price in prices:
+                plans.add("forex")
+    except stripe.StripeError:
+        raise HTTPException(503, "Subscription check unavailable. Try again.")
+    if plans:
+        return plans
+    raise HTTPException(403, "An active Foxorox subscription is required.")
+
+
+@app.post("/upgrade-plan")
+def upgrade_plan(request: IncomingRequest, email: str = Depends(verified_email)):
+    origin = request.headers.get("origin")
+    if origin not in web_origins:
+        raise HTTPException(403, "Open the upgrade from the Foxorox dashboard.")
+    if not premium_three_day_price or not upgrade_configuration:
+        raise HTTPException(503, "Plan upgrades are not available yet.")
+
+    try:
+        eligible = []
+        for customer, subscription in active_subscriptions(email):
+            items = subscription["items"].data
+            if any(item.price.id in premium_prices for item in items):
+                raise HTTPException(409, "Your account already has an active Premium plan.")
+            if len(items) == 1 and items[0].price.id in basic_three_day_prices:
+                eligible.append((customer, subscription.id, items[0]))
+        if len(eligible) != 1:
+            raise HTTPException(409, "An account with exactly one active Basic 3-Day subscription is required.")
+
+        customer, subscription, item = eligible[0]
+        dashboard = f"{origin}/dashboard#analyze"
+        session = portal_client.v1.billing_portal.sessions.create({
+            "customer": customer,
+            "configuration": upgrade_configuration,
+            "return_url": dashboard,
+            "flow_data": {
+                "type": "subscription_update_confirm",
+                "after_completion": {"type": "redirect", "redirect": {"return_url": dashboard}},
+                "subscription_update_confirm": {
+                    "subscription": subscription,
+                    "items": [{"id": item.id, "price": premium_three_day_price, "quantity": item.quantity or 1}],
+                },
+            },
+        })
+        return {"url": session.url}
+    except stripe.StripeError:
+        logger.exception("Could not create Stripe upgrade session")
+        raise HTTPException(503, "Could not open Stripe to change your plan. Try again.")
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+def analyze_symbol(symbol, inputs):
+    try:
+        period = "365d" if getattr(inputs, "index", None) == "forex" else "300d"
+        history = yf.Ticker(symbol).history(period=period, interval="1d", timeout=12, raise_errors=True)
+    except Exception:
+        raise HTTPException(503, "Market data unavailable. Try again.")
+    if history.empty:
+        raise HTTPException(422, "No market data for this symbol.")
+    timezone, cutoff = premium_market_hours.get(getattr(inputs, "index", None), (market_timezone, daily_data_cutoff))
+    now = datetime.now(timezone)
+    if getattr(inputs, "index", None) == "forex":
+        # Yahoo spot FX daily bars are timestamped by the vendor's exchange timezone.
+        market_date = now.astimezone(history.index.tz).date() if history.index.tz else now.date()
+        history = history[history.index.date < market_date]
+    elif now.time() < cutoff:
+        history = history[history.index.date < now.date()]
+    try:
+        result = analyze_history(
+            history, inputs.threshold, inputs.iterations, inputs.depth,
+            inputs.learning_rate, inputs.direction,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"symbol": symbol, "direction": inputs.direction, "threshold": inputs.threshold, **result}
+
+
+@app.post("/analyze")
+def analyze(inputs: AnalysisRequest, plans: set[str] = Depends(analyzer_plan)):
+    if not plans & {"basic", "premium"}:
+        raise HTTPException(403, "This analysis requires an active Basic or Premium subscription.")
+    symbol = inputs.symbol.strip().upper()
+    if symbol not in symbols:
+        raise HTTPException(400, "Select a supported symbol.")
+    if not compute_slots.acquire(blocking=False):
+        raise HTTPException(429, "Analysis is busy. Try again shortly.")
+    try:
+        return analyze_symbol(symbol, inputs)
+    finally:
+        compute_slots.release()
+
+
+def market_data_version(now, cutoff=daily_data_cutoff):
+    day = now.date()
+    if now.time() < cutoff:
+        day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+async def compute_index(scan, inputs):
+    incomplete = False
+    try:
+        try:
+            members = await run_in_threadpool(index_members, inputs.index, int(clock() // 86400))
+        except Exception:
+            logger.exception("Could not load index members")
+            raise RuntimeError("Index members unavailable. Try again.")
+        scan.append(json.dumps({"total": len(members)}) + "\n")
+        for symbol, company in members:
+            try:
+                result = await run_in_threadpool(analyze_symbol, symbol, inputs)
+                line = json.dumps({"company": company, **result}, allow_nan=False)
+            except Exception as exc:
+                incomplete = True
+                if not isinstance(exc, HTTPException):
+                    logger.exception("Analysis failed for %s", symbol)
+                detail = exc.detail if isinstance(exc, HTTPException) else "Analysis unavailable."
+                line = json.dumps({"company": company, "symbol": symbol, "error": detail})
+            scan.append(line + "\n")
+        scan.append('{"complete":true}\n')
+        scan.expires_at = monotonic() + (300 if incomplete else 86400)
+    except Exception as exc:
+        scan.append(json.dumps({"scanError": str(exc)}) + "\n")
+    finally:
+        compute_slots.release()
+
+
+@app.post("/analyze-index")
+async def analyze_index(inputs: IndexRequest, plans: set[str] = Depends(analyzer_plan)):
+    if inputs.index == "forex":
+        if "forex" not in plans:
+            raise HTTPException(403, "This scan requires an active Forex Monthly subscription.")
+    elif inputs.index in premium_constituents:
+        if "premium" not in plans:
+            raise HTTPException(403, "This index requires an active Foxorox Premium (Global) subscription.")
+    elif not plans & {"basic", "premium"}:
+        raise HTTPException(403, "This index requires an active Basic or Premium subscription.")
+
+    timezone, cutoff = premium_market_hours.get(inputs.index, (market_timezone, daily_data_cutoff))
+    now = datetime.now(timezone)
+    version = now.date() if inputs.index == "forex" else market_data_version(now, cutoff)
+    key = (version, inputs.index, inputs.direction, inputs.threshold, inputs.iterations,
+           inputs.depth, inputs.learning_rate)
+    for cached_key, cached in list(index_scans.items()):
+        if cached.task.done() and ((cached_key[1] == inputs.index and cached_key[0] != version) or cached.expires_at <= monotonic()):
+            del index_scans[cached_key]
+
+    scan = index_scans.get(key)
+    if scan is None:
+        if not compute_slots.acquire(blocking=False):
+            raise HTTPException(429, "Another index scan is running. Please try again shortly.")
+        if len(index_scans) >= max_cached_scans:
+            del index_scans[next(iter(index_scans))]
+        scan = IndexScan()
+        index_scans[key] = scan
+        scan.task = asyncio.create_task(compute_index(scan, inputs))
+
+    async def stream():
+        position = 0
+        while True:
+            pending = scan.lines[position:]
+            if pending:
+                position += len(pending)
+                yield "".join(pending)
+                continue
+            if scan.task.done():
+                return
+            try:
+                await asyncio.wait_for(scan.updated.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                yield '{"heartbeat":true}\n'
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
