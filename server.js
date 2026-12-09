@@ -39,6 +39,8 @@ const priceIds = {
   forex_monthly: "price_1RwgJMJ4fqnNjw0FyDI9GsiC" // 🆕 FOREX
 };
 
+require("./account-billing").installAccountBilling(app, admin.auth(), stripe, priceIds);
+
 app.post("/create-checkout-session", async (req, res) => {
   const { plan, email, pricingVersion } = req.body;
   if (!Object.hasOwn(priceIds, plan) || !email)
