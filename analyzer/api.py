@@ -99,6 +99,8 @@ premium_prices = frozenset({
 premium_constituents = json.loads(
     Path(__file__).with_name("premium_constituents.json").read_text(encoding="utf-8")
 )
+ftse_snapshot = json.loads(Path(__file__).with_name("ftse100.json").read_text(encoding="utf-8"))
+ftse_members = tuple((member["symbol"], member["name"]) for member in ftse_snapshot["members"])
 premium_market_hours = {
     "forex": (ZoneInfo("Europe/London"), time(0)),
     "dax40": (ZoneInfo("Europe/Berlin"), time(17, 45)),
@@ -171,6 +173,8 @@ index_sources = {
 def index_members(index, day):
     if index == "forex":
         return forex_members
+    if index == "ftse100":
+        return ftse_members
     if index in premium_constituents:
         return tuple((symbol, name) for name, symbol in premium_constituents[index].items())
     page, symbol_column, name_column, minimum = index_sources[index]
@@ -368,7 +372,13 @@ async def compute_index(scan, inputs):
                 if not isinstance(exc, HTTPException):
                     logger.exception("Analysis failed for %s", symbol)
                 detail = exc.detail if isinstance(exc, HTTPException) else "Analysis unavailable."
-                line = json.dumps({"company": company, "symbol": symbol, "error": detail})
+                row = {"company": company, "symbol": symbol, "error": detail}
+                if inputs.index == "ftse100":
+                    row["missingData"] = detail in {
+                        "Market data unavailable. Try again.", "No market data for this symbol.",
+                        "At least 60 valid daily sessions are required.",
+                    }
+                line = json.dumps(row)
             scan.append(line + "\n")
         scan.append('{"complete":true}\n')
         scan.expires_at = monotonic() + (300 if incomplete else 86400)
@@ -383,7 +393,7 @@ async def analyze_index(inputs: IndexRequest, plans: set[str] = Depends(analyzer
     if inputs.index == "forex":
         if "forex" not in plans:
             raise HTTPException(403, "This scan requires an active Forex Monthly subscription.")
-    elif inputs.index in premium_constituents:
+    elif inputs.index == "ftse100" or inputs.index in premium_constituents:
         if "premium" not in plans:
             raise HTTPException(403, "This index requires an active Foxorox Premium (Global) subscription.")
     elif not plans & {"basic", "premium"}:
