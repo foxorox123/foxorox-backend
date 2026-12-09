@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from io import StringIO
 from pathlib import Path
@@ -26,6 +27,7 @@ from firebase_admin import auth, credentials
 from pydantic import BaseModel, Field
 
 from model import analyze_history
+from refresh_ftse100 import refresh_members, latest_members
 
 firebase_app = firebase_admin.initialize_app(
     credentials.Certificate(os.environ["FIREBASE_ADMIN_FILE"]),
@@ -99,8 +101,7 @@ premium_prices = frozenset({
 premium_constituents = json.loads(
     Path(__file__).with_name("premium_constituents.json").read_text(encoding="utf-8")
 )
-ftse_snapshot = json.loads(Path(__file__).with_name("ftse100.json").read_text(encoding="utf-8"))
-ftse_members = tuple((member["symbol"], member["name"]) for member in ftse_snapshot["members"])
+ftse_members = latest_members()
 premium_market_hours = {
     "forex": (ZoneInfo("Europe/London"), time(0)),
     "dax40": (ZoneInfo("Europe/Berlin"), time(17, 45)),
@@ -110,7 +111,28 @@ premium_market_hours = {
     "nikkei225": (ZoneInfo("Asia/Tokyo"), time(15, 45)),
 }
 
-app = FastAPI(title="Foxorox Analyzer")
+async def refresh_ftse_loop():
+    global ftse_members
+    while True:
+        try:
+            ftse_members = await run_in_threadpool(refresh_members)
+        except Exception:
+            logging.getLogger("uvicorn.error").exception("Keeping last complete FTSE 100 list")
+        await asyncio.sleep(86400)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(refresh_ftse_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="Foxorox Analyzer", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=web_origins,
@@ -173,8 +195,6 @@ index_sources = {
 def index_members(index, day):
     if index == "forex":
         return forex_members
-    if index == "ftse100":
-        return ftse_members
     if index in premium_constituents:
         return tuple((symbol, name) for name, symbol in premium_constituents[index].items())
     page, symbol_column, name_column, minimum = index_sources[index]
@@ -358,7 +378,7 @@ async def compute_index(scan, inputs):
     incomplete = False
     try:
         try:
-            members = await run_in_threadpool(index_members, inputs.index, int(clock() // 86400))
+            members = ftse_members if inputs.index == "ftse100" else await run_in_threadpool(index_members, inputs.index, int(clock() // 86400))
         except Exception:
             logger.exception("Could not load index members")
             raise RuntimeError("Index members unavailable. Try again.")
