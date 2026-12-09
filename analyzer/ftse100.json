@@ -1,0 +1,506 @@
+{
+  "source": "https://apidata.londonstockexchange.com/instrument-summaries/v1?indexCode=UKX",
+  "updated": "2026-12-09",
+  "members": [
+    {
+      "code": "AAF",
+      "symbol": "AAF.L",
+      "name": "Airtel Africa Plc"
+    },
+    {
+      "code": "AAL",
+      "symbol": "AAL.L",
+      "name": "Anglo American Plc"
+    },
+    {
+      "code": "ABDN",
+      "symbol": "ABDN.L",
+      "name": "Aberdeen Group Plc"
+    },
+    {
+      "code": "ABF",
+      "symbol": "ABF.L",
+      "name": "Associated British Foods Plc"
+    },
+    {
+      "code": "ADM",
+      "symbol": "ADM.L",
+      "name": "Admiral Group Plc"
+    },
+    {
+      "code": "ALW",
+      "symbol": "ALW.L",
+      "name": "Alliance Witan Plc"
+    },
+    {
+      "code": "ANTO",
+      "symbol": "ANTO.L",
+      "name": "Antofagasta Plc"
+    },
+    {
+      "code": "AUTO",
+      "symbol": "AUTO.L",
+      "name": "Autotrader Group Plc"
+    },
+    {
+      "code": "AV.",
+      "symbol": "AV.L",
+      "name": "Aviva Plc"
+    },
+    {
+      "code": "AZN",
+      "symbol": "AZN.L",
+      "name": "Astrazeneca Plc"
+    },
+    {
+      "code": "BA.",
+      "symbol": "BA.L",
+      "name": "Bae Systems Plc"
+    },
+    {
+      "code": "BAB",
+      "symbol": "BAB.L",
+      "name": "Babcock International Group Plc"
+    },
+    {
+      "code": "BARC",
+      "symbol": "BARC.L",
+      "name": "Barclays Plc"
+    },
+    {
+      "code": "BATS",
+      "symbol": "BATS.L",
+      "name": "British American Tobacco Plc"
+    },
+    {
+      "code": "BBOX",
+      "symbol": "BBOX.L",
+      "name": "Tritax Big Box Reit Plc"
+    },
+    {
+      "code": "BBY",
+      "symbol": "BBY.L",
+      "name": "Balfour Beatty Plc"
+    },
+    {
+      "code": "BGEO",
+      "symbol": "BGEO.L",
+      "name": "Lion Finance Group Plc"
+    },
+    {
+      "code": "BLND",
+      "symbol": "BLND.L",
+      "name": "British Land Company Plc"
+    },
+    {
+      "code": "BNZL",
+      "symbol": "BNZL.L",
+      "name": "Bunzl Plc"
+    },
+    {
+      "code": "BP.",
+      "symbol": "BP.L",
+      "name": "Bp Plc"
+    },
+    {
+      "code": "BRBY",
+      "symbol": "BRBY.L",
+      "name": "Burberry Group Plc"
+    },
+    {
+      "code": "BT.A",
+      "symbol": "BT-A.L",
+      "name": "Bt Group Plc"
+    },
+    {
+      "code": "BTRW",
+      "symbol": "BTRW.L",
+      "name": "Barratt Redrow Plc"
+    },
+    {
+      "code": "CCC",
+      "symbol": "CCC.L",
+      "name": "Computacenter Plc"
+    },
+    {
+      "code": "CCEP",
+      "symbol": "CCEP.L",
+      "name": "Coca-Cola Europacific Partners Plc"
+    },
+    {
+      "code": "CCH",
+      "symbol": "CCH.L",
+      "name": "Coca-Cola Hbc Ag"
+    },
+    {
+      "code": "CNA",
+      "symbol": "CNA.L",
+      "name": "Centrica Plc"
+    },
+    {
+      "code": "CPG",
+      "symbol": "CPG.L",
+      "name": "Compass Group Plc"
+    },
+    {
+      "code": "CRDA",
+      "symbol": "CRDA.L",
+      "name": "Croda International Plc"
+    },
+    {
+      "code": "CTEC",
+      "symbol": "CTEC.L",
+      "name": "Convatec Group Plc"
+    },
+    {
+      "code": "DCC",
+      "symbol": "DCC.L",
+      "name": "Dcc Energy Plc"
+    },
+    {
+      "code": "DGE",
+      "symbol": "DGE.L",
+      "name": "Diageo Plc"
+    },
+    {
+      "code": "DPLM",
+      "symbol": "DPLM.L",
+      "name": "Diploma Plc"
+    },
+    {
+      "code": "EDV",
+      "symbol": "EDV.L",
+      "name": "Endeavour Mining Plc"
+    },
+    {
+      "code": "EXPN",
+      "symbol": "EXPN.L",
+      "name": "Experian Plc"
+    },
+    {
+      "code": "EZJ",
+      "symbol": "EZJ.L",
+      "name": "Easyjet Plc"
+    },
+    {
+      "code": "FCIT",
+      "symbol": "FCIT.L",
+      "name": "F&c Investment Trust Plc"
+    },
+    {
+      "code": "FRES",
+      "symbol": "FRES.L",
+      "name": "Fresnillo Plc"
+    },
+    {
+      "code": "GAW",
+      "symbol": "GAW.L",
+      "name": "Games Workshop Group Plc"
+    },
+    {
+      "code": "GLEN",
+      "symbol": "GLEN.L",
+      "name": "Glencore Plc"
+    },
+    {
+      "code": "GSK",
+      "symbol": "GSK.L",
+      "name": "Gsk Plc"
+    },
+    {
+      "code": "HLMA",
+      "symbol": "HLMA.L",
+      "name": "Halma Plc"
+    },
+    {
+      "code": "HLN",
+      "symbol": "HLN.L",
+      "name": "Haleon Plc"
+    },
+    {
+      "code": "HSBA",
+      "symbol": "HSBA.L",
+      "name": "Hsbc Holdings Plc"
+    },
+    {
+      "code": "HSX",
+      "symbol": "HSX.L",
+      "name": "Hiscox Ltd"
+    },
+    {
+      "code": "HWDN",
+      "symbol": "HWDN.L",
+      "name": "Howden Joinery Group Plc"
+    },
+    {
+      "code": "IAG",
+      "symbol": "IAG.L",
+      "name": "International Consolidated Airlines Group S.A."
+    },
+    {
+      "code": "ICG",
+      "symbol": "ICG.L",
+      "name": "Icg Plc"
+    },
+    {
+      "code": "IGG",
+      "symbol": "IGG.L",
+      "name": "Ig Group Holdings Plc"
+    },
+    {
+      "code": "IHG",
+      "symbol": "IHG.L",
+      "name": "Intercontinental Hotels Group Plc"
+    },
+    {
+      "code": "III",
+      "symbol": "III.L",
+      "name": "3i Group Plc"
+    },
+    {
+      "code": "IMB",
+      "symbol": "IMB.L",
+      "name": "Imperial Brands Plc"
+    },
+    {
+      "code": "IMI",
+      "symbol": "IMI.L",
+      "name": "Imi Plc"
+    },
+    {
+      "code": "INF",
+      "symbol": "INF.L",
+      "name": "Informa Plc"
+    },
+    {
+      "code": "INVP",
+      "symbol": "INVP.L",
+      "name": "Investec Plc"
+    },
+    {
+      "code": "ITH",
+      "symbol": "ITH.L",
+      "name": "Ithaca Energy Plc"
+    },
+    {
+      "code": "ITRK",
+      "symbol": "ITRK.L",
+      "name": "Intertek Group Plc"
+    },
+    {
+      "code": "JD.",
+      "symbol": "JD.L",
+      "name": "Jd Sports Fashion Plc"
+    },
+    {
+      "code": "KGF",
+      "symbol": "KGF.L",
+      "name": "Kingfisher Plc"
+    },
+    {
+      "code": "LAND",
+      "symbol": "LAND.L",
+      "name": "Land Securities Group Plc"
+    },
+    {
+      "code": "LGEN",
+      "symbol": "LGEN.L",
+      "name": "Legal & General Group Plc"
+    },
+    {
+      "code": "LLOY",
+      "symbol": "LLOY.L",
+      "name": "Lloyds Banking Group Plc"
+    },
+    {
+      "code": "LMP",
+      "symbol": "LMP.L",
+      "name": "Londonmetric Property Plc"
+    },
+    {
+      "code": "LSEG",
+      "symbol": "LSEG.L",
+      "name": "London Stock Exchange Group Plc"
+    },
+    {
+      "code": "MKS",
+      "symbol": "MKS.L",
+      "name": "Marks And Spencer Group Plc"
+    },
+    {
+      "code": "MNG",
+      "symbol": "MNG.L",
+      "name": "M&g Plc"
+    },
+    {
+      "code": "MRO",
+      "symbol": "MRO.L",
+      "name": "Melrose Industries Plc"
+    },
+    {
+      "code": "MTLN",
+      "symbol": "MTLN.L",
+      "name": "Metlen Energy & Metals Plc"
+    },
+    {
+      "code": "NG.",
+      "symbol": "NG.L",
+      "name": "National Grid Plc"
+    },
+    {
+      "code": "NWG",
+      "symbol": "NWG.L",
+      "name": "Natwest Group Plc"
+    },
+    {
+      "code": "NXT",
+      "symbol": "NXT.L",
+      "name": "Next Plc"
+    },
+    {
+      "code": "PCT",
+      "symbol": "PCT.L",
+      "name": "Polar Capital Technology Trust Plc"
+    },
+    {
+      "code": "PRU",
+      "symbol": "PRU.L",
+      "name": "Prudential Plc"
+    },
+    {
+      "code": "PSH",
+      "symbol": "PSH.L",
+      "name": "Pershing Square Holdings Ltd"
+    },
+    {
+      "code": "PSON",
+      "symbol": "PSON.L",
+      "name": "Pearson Plc"
+    },
+    {
+      "code": "REL",
+      "symbol": "REL.L",
+      "name": "Relx Plc"
+    },
+    {
+      "code": "RIO",
+      "symbol": "RIO.L",
+      "name": "Rio Tinto Plc"
+    },
+    {
+      "code": "RKT",
+      "symbol": "RKT.L",
+      "name": "Reckitt Benckiser Group Plc"
+    },
+    {
+      "code": "RR.",
+      "symbol": "RR.L",
+      "name": "Rolls-Royce Holdings Plc"
+    },
+    {
+      "code": "RTO",
+      "symbol": "RTO.L",
+      "name": "Rentokil Initial Plc"
+    },
+    {
+      "code": "SBRY",
+      "symbol": "SBRY.L",
+      "name": "Sainsbury (j) Plc"
+    },
+    {
+      "code": "SDLF",
+      "symbol": "SDLF.L",
+      "name": "Standard Life Plc"
+    },
+    {
+      "code": "SGE",
+      "symbol": "SGE.L",
+      "name": "The Sage Group Plc"
+    },
+    {
+      "code": "SGRO",
+      "symbol": "SGRO.L",
+      "name": "Segro Plc"
+    },
+    {
+      "code": "SHEL",
+      "symbol": "SHEL.L",
+      "name": "Shell Plc"
+    },
+    {
+      "code": "SMIN",
+      "symbol": "SMIN.L",
+      "name": "Smiths Group Plc"
+    },
+    {
+      "code": "SMT",
+      "symbol": "SMT.L",
+      "name": "Scottish Mortgage Investment Trust Plc"
+    },
+    {
+      "code": "SN.",
+      "symbol": "SN.L",
+      "name": "Smith & Nephew Plc"
+    },
+    {
+      "code": "SPX",
+      "symbol": "SPX.L",
+      "name": "Spirax Group Plc"
+    },
+    {
+      "code": "SSE",
+      "symbol": "SSE.L",
+      "name": "Sse Plc"
+    },
+    {
+      "code": "STAN",
+      "symbol": "STAN.L",
+      "name": "Standard Chartered Plc"
+    },
+    {
+      "code": "STJ",
+      "symbol": "STJ.L",
+      "name": "St. James'S Place Plc"
+    },
+    {
+      "code": "SVT",
+      "symbol": "SVT.L",
+      "name": "Severn Trent Plc"
+    },
+    {
+      "code": "TSCO",
+      "symbol": "TSCO.L",
+      "name": "Tesco Plc"
+    },
+    {
+      "code": "ULVR",
+      "symbol": "ULVR.L",
+      "name": "Unilever Plc"
+    },
+    {
+      "code": "UU.",
+      "symbol": "UU.L",
+      "name": "United Utilities Group Plc"
+    },
+    {
+      "code": "VOD",
+      "symbol": "VOD.L",
+      "name": "Vodafone Group Plc"
+    },
+    {
+      "code": "WEIR",
+      "symbol": "WEIR.L",
+      "name": "Weir Plc"
+    },
+    {
+      "code": "WPP",
+      "symbol": "WPP.L",
+      "name": "Wpp Plc"
+    },
+    {
+      "code": "WTB",
+      "symbol": "WTB.L",
+      "name": "Whitbread Plc"
+    }
+  ]
+}
