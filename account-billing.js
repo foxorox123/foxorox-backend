@@ -54,6 +54,29 @@ function installAccountBilling(app, auth, stripe, priceIds) {
     }
   });
 
+  app.post("/account/stop-renewal", requireVerifiedAccount, async (req, res) => {
+    const id = req.body?.subscriptionId;
+    if (req.body?.confirm !== true || typeof id !== "string" || !/^sub_[A-Za-z0-9]+$/.test(id)) {
+      return res.status(400).json({ error: "Confirm the subscription you want to cancel." });
+    }
+    try {
+      for await (const subscription of subscriptionsFor(req.accountEmail)) {
+        if (subscription.id !== id) continue;
+        if (!subscription.cancellationScheduled) {
+          const updated = await stripe.subscriptions.update(id, { cancel_at_period_end: true });
+          if (!updated.cancel_at_period_end && !updated.cancel_at) {
+            return res.status(409).json({ error: "Stripe has not confirmed cancellation. Refresh your subscription details." });
+          }
+        }
+        return res.json({ id, cancellationScheduled: true });
+      }
+      return res.status(404).json({ error: "This subscription is no longer available on your account." });
+    } catch (error) {
+      console.error("Could not schedule cancellation", { type: error.type, code: error.code, requestId: error.requestId });
+      return res.status(503).json({ error: "Could not confirm cancellation with Stripe. Please try again or contact support.foxorox@gmail.com." });
+    }
+  });
+
   app.post("/account/cancel-subscription", requireVerifiedAccount, async (req, res) => {
     const id = req.body?.subscriptionId;
     if (typeof id !== "string" || !/^sub_[A-Za-z0-9]+$/.test(id)) return res.sendStatus(400);
