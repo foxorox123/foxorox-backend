@@ -27,7 +27,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from firebase_admin import auth, credentials
 from pydantic import BaseModel, Field
 
-from model import analyze_history
+from model import analyze_history, daily_chart
 from diamond import regime, forecast, clean, stock_trend
 from refresh_ftse100 import refresh_members, latest_members
 
@@ -554,8 +554,9 @@ async def compute_diamond(scan, cutoff):
         as_of = index.index[-1].date()
         market = await run_in_threadpool(regime, index)
         members = await run_in_threadpool(index_members, "sp500", int(clock() // 86400))
-        scan.append(json.dumps({"total": len(members), "market": market, "asOf": as_of.isoformat()})+"\n")
-        rows, failed, processed = [], 0, 0
+        direction = {"long": "bullish", "short": "bearish", "neutral": "neutral"}[market["direction"]]
+        scan.append(json.dumps({"total": len(members), "market": {**market, "direction": direction}, "asOf": as_of.isoformat()})+"\n")
+        rows, failed, processed, eligible = [], 0, 0, 0
         if market["direction"] != "neutral":
             for symbol, company in members:
                 try:
@@ -564,7 +565,14 @@ async def compute_diamond(scan, cutoff):
                         raise ValueError("Stale stock data")
                     result = await run_in_threadpool(forecast, history, market["direction"])
                     if result is not None:
-                        rows.append({"symbol": symbol, "company": company, **result})
+                        eligible += 1
+                        candidate = {"symbol": symbol, "company": company, "direction": direction, **result}
+                        # Keep only six charts, using exactly the history fed to the model.
+                        if len(rows) < 6 or (-candidate["probability"], symbol) < (-rows[-1]["probability"], rows[-1]["symbol"]):
+                            candidate["chart"] = daily_chart(history)
+                            rows.append(candidate)
+                            rows.sort(key=lambda row: (-row["probability"], row["symbol"]))
+                            del rows[6:]
                 except Exception:
                     failed += 1
                 processed += 1
@@ -574,7 +582,7 @@ async def compute_diamond(scan, cutoff):
                 raise ValueError("Insufficient data coverage: more than 10% of stocks could not be evaluated.")
         rows.sort(key=lambda row: (-row["probability"], row["symbol"]))
         scan.append(json.dumps({"complete": True, "processed": processed, "failed": failed,
-            "eligible": len(rows), "picks": rows[:6]}, allow_nan=False)+"\n")
+            "eligible": eligible, "picks": rows}, allow_nan=False)+"\n")
         scan.expires_at = monotonic()+900
     except Exception as exc:
         logger.exception("Diamond scan failed")

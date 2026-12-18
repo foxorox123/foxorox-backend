@@ -1,6 +1,7 @@
 import unittest
 import numpy as np
 import pandas as pd
+from model import daily_chart
 from diamond import clean, regime, forecast, stock_trend, training_data
 
 def bars(close):
@@ -12,6 +13,14 @@ class DiamondTests(unittest.TestCase):
         self.assertEqual(regime(bars(np.exp(np.arange(100)*.001)))["direction"],"long")
         self.assertEqual(regime(bars(np.exp(-np.arange(100)*.001)))["direction"],"short")
         self.assertEqual(regime(bars(np.ones(100)))["direction"],"neutral")
+    def test_chart(self):
+        b=bars(np.arange(200)+1.)
+        chart=daily_chart(b)
+        self.assertEqual(len(chart),150)
+        self.assertEqual(chart[-1]["date"],b.index[-1].date().isoformat())
+        self.assertEqual(chart[-1]["close"],200.)
+        self.assertEqual(chart[-1]["sma5"],198.)
+        self.assertEqual(chart[-1]["sma21"],190.)
     def test_labels(self):
         b=bars(np.arange(100)+1.)
         b.iloc[6,b.columns.get_loc("Close")]=.1
