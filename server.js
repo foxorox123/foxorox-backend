@@ -39,6 +39,7 @@ const priceIds = {
   forex_monthly: "price_1RwgJMJ4fqnNjw0FyDI9GsiC" // 🆕 FOREX
 };
 
+require("./diamond-billing").installDiamondBilling(app, admin.auth(), stripe);
 require("./account-billing").installAccountBilling(app, admin.auth(), stripe, priceIds);
 
 app.post("/create-checkout-session", async (req, res) => {

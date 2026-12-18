@@ -1,3 +1,4 @@
+const { isDiamondPrice } = require("./diamond-billing");
 const ORIGIN = "https://foxorox.com";
 
 function installAccountBilling(app, auth, stripe, priceIds) {
@@ -32,7 +33,7 @@ function installAccountBilling(app, auth, stripe, priceIds) {
     for await (const customer of stripe.customers.list({ email, limit: 20 })) {
       for await (const subscription of stripe.subscriptions.list({ customer: customer.id, limit: 20 })) {
         if (!["active", "trialing", "past_due", "unpaid"].includes(subscription.status)) continue;
-        const namesForSubscription = [...new Set(subscription.items.data.map(({ price }) => names.get(price.id)).filter(Boolean))];
+        const namesForSubscription = [...new Set(subscription.items.data.map(({ price }) => isDiamondPrice(price) ? "Diamond Monthly" : names.get(price.id)).filter(Boolean))];
         if (!namesForSubscription.length) continue;
         yield {
           customer: customer.id, id: subscription.id, name: namesForSubscription.join(", "),
