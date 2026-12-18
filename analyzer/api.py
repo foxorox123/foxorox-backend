@@ -4,6 +4,7 @@ import logging
 import os
 from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from time import monotonic, time as clock
@@ -212,7 +213,7 @@ def index_members(index, day):
     raise ValueError("Incomplete index membership list.")
 
 
-def verified_email(credential: HTTPAuthorizationCredentials = Depends(bearer)):
+def verified_user(credential: HTTPAuthorizationCredentials = Depends(bearer)):
     try:
         user = auth.verify_id_token(credential.credentials, app=firebase_app)
     except (ValueError, auth.InvalidIdTokenError):
@@ -220,7 +221,20 @@ def verified_email(credential: HTTPAuthorizationCredentials = Depends(bearer)):
     if not user.get("email_verified") or not user.get("email"):
         raise HTTPException(403, "A verified email is required.")
 
+    return user
+
+
+def verified_email(user: dict = Depends(verified_user)):
     return user["email"]
+
+
+# SHA-256 of the Firebase UID for the owner’s Premium test account.
+OWNER_TEST_UID_HASH = "b8473e18b74feb130dcf8b8bb5b88b1b5da17edffb2bd07842e8e8307dd67b1d"
+
+
+def has_owner_test_access(user: dict) -> bool:
+    uid = user.get("uid", "")
+    return bool(uid) and sha256(uid.encode("utf-8")).hexdigest() == OWNER_TEST_UID_HASH
 
 
 def active_subscriptions(email):
@@ -244,9 +258,19 @@ def active_price_ids(email):
         raise HTTPException(503, "Subscription check unavailable. Try again.")
 
 
-def analyzer_plan(email: str = Depends(verified_email)):
-    prices = active_price_ids(email)
-    plans = set()
+def account_price_ids(email, has_test_access):
+    try:
+        return active_price_ids(email)
+    except HTTPException as error:
+        if has_test_access and error.status_code == 503:
+            return set()
+        raise
+
+
+def analyzer_plan(user: dict = Depends(verified_user)):
+    has_test_access = has_owner_test_access(user)
+    prices = account_price_ids(user["email"], has_test_access)
+    plans = {"premium"} if has_test_access else set()
     if prices & premium_prices:
         plans.add("premium")
     if prices & allowed_prices:
@@ -259,9 +283,10 @@ def analyzer_plan(email: str = Depends(verified_email)):
 
 
 @app.get("/my-plans")
-def my_plans(response: Response, email: str = Depends(verified_email)):
+def my_plans(response: Response, user: dict = Depends(verified_user)):
     response.headers["Cache-Control"] = "private, no-store"
-    prices = active_price_ids(email)
+    has_test_access = has_owner_test_access(user)
+    prices = account_price_ids(user["email"], has_test_access)
     labels = [
         ("Basic 3-Day", basic_three_day_prices),
         ("Basic Monthly", {"price_1RiZxFJ4fqnNjw0F5z3SCLsX"}),
@@ -276,7 +301,10 @@ def my_plans(response: Response, email: str = Depends(verified_email)):
         labels.append(("Basic", allowed_prices - listed_prices))
     if prices & (premium_prices - listed_prices):
         labels.append(("Premium (Global)", premium_prices - listed_prices))
-    return {"plans": [label for label, ids in labels if prices & ids]}
+    plans = [label for label, ids in labels if prices & ids]
+    if has_test_access:
+        plans.append("Admin Test Access")
+    return {"plans": plans}
 
 
 @app.post("/upgrade-plan")
