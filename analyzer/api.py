@@ -28,6 +28,7 @@ from firebase_admin import auth, credentials
 from pydantic import BaseModel, Field
 
 from model import analyze_history
+from diamond import regime, forecast, clean, stock_trend
 from refresh_ftse100 import refresh_members, latest_members
 
 firebase_app = firebase_admin.initialize_app(
@@ -247,13 +248,24 @@ def active_subscriptions(email):
             yield customer.id, subscription
 
 
+DIAMOND_KEY = "foxorox_diamond_monthly_v1"
+DIAMOND_ENTITLEMENT = "diamond_entitlement"
+
+def is_diamond_price(price):
+    recurring = price.get("recurring") or {}
+    return (price.get("lookup_key") == DIAMOND_KEY and price.get("currency") == "usd"
+            and price.get("unit_amount") == 100000 and recurring.get("interval") == "month"
+            and recurring.get("interval_count") == 1)
+
 def active_price_ids(email):
     try:
-        return {
-            item.price.id
-            for _, subscription in active_subscriptions(email)
-            for item in subscription["items"].data
-        }
+        prices = set()
+        for _, subscription in active_subscriptions(email):
+            for item in subscription["items"].data:
+                prices.add(item.price.id)
+                if is_diamond_price(item.price):
+                    prices.add(DIAMOND_ENTITLEMENT)
+        return prices
     except stripe.StripeError:
         raise HTTPException(503, "Subscription check unavailable. Try again.")
 
@@ -270,7 +282,9 @@ def account_price_ids(email, has_test_access):
 def analyzer_plan(user: dict = Depends(verified_user)):
     has_test_access = has_owner_test_access(user)
     prices = account_price_ids(user["email"], has_test_access)
-    plans = {"premium"} if has_test_access else set()
+    plans = {"premium", "diamond"} if has_test_access else set()
+    if DIAMOND_ENTITLEMENT in prices:
+        plans.update({"premium", "diamond"})
     if prices & premium_prices:
         plans.add("premium")
     if prices & allowed_prices:
@@ -295,6 +309,7 @@ def my_plans(response: Response, user: dict = Depends(verified_user)):
         ("Global Monthly", {"price_1Ria0DJ4fqnNjw0Fiy21BPEq"}),
         ("Global Yearly", {"price_1Ria1PJ4fqnNjw0FxoFy0z6Q"}),
         ("Forex Monthly", {forex_price}),
+        ("Diamond Monthly", {DIAMOND_ENTITLEMENT}),
     ]
     listed_prices = set().union(*(ids for _, ids in labels))
     if prices & (allowed_prices - listed_prices):
@@ -304,7 +319,8 @@ def my_plans(response: Response, user: dict = Depends(verified_user)):
     plans = [label for label, ids in labels if prices & ids]
     if has_test_access:
         plans.append("Admin Test Access")
-    return {"plans": plans}
+        plans.append("Diamond (Admin Access)")
+    return {"plans": plans, "diamond": has_test_access or DIAMOND_ENTITLEMENT in prices}
 
 
 @app.post("/upgrade-plan")
@@ -522,3 +538,106 @@ async def analyze_index(inputs: IndexRequest, plans: set[str] = Depends(analyzer
                 yield '{"heartbeat":true}\n'
 
     return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+
+def diamond_history(symbol, cutoff):
+    history = yf.Ticker(symbol).history(
+        start=cutoff - timedelta(days=360), end=cutoff + timedelta(days=1),
+        interval="1d", timeout=12, raise_errors=True, auto_adjust=True)
+    return clean(history[history.index.date <= cutoff])
+
+async def compute_diamond(scan, cutoff):
+    try:
+        index = await run_in_threadpool(diamond_history, "^GSPC", cutoff)
+        if index.empty or (cutoff - index.index[-1].date()).days > 4:
+            raise ValueError("Index data is stale.")
+        as_of = index.index[-1].date()
+        market = await run_in_threadpool(regime, index)
+        members = await run_in_threadpool(index_members, "sp500", int(clock() // 86400))
+        scan.append(json.dumps({"total": len(members), "market": market, "asOf": as_of.isoformat()})+"\n")
+        rows, failed, processed = [], 0, 0
+        if market["direction"] != "neutral":
+            for symbol, company in members:
+                try:
+                    history = await run_in_threadpool(diamond_history, symbol, as_of)
+                    if history.empty or history.index[-1].date() != as_of:
+                        raise ValueError("Stale stock data")
+                    result = await run_in_threadpool(forecast, history, market["direction"])
+                    if result is not None:
+                        rows.append({"symbol": symbol, "company": company, **result})
+                except Exception:
+                    failed += 1
+                processed += 1
+                if processed % 5 == 0:
+                    scan.append(json.dumps({"processed": processed, "failed": failed})+"\n")
+            if failed > len(members)*.1:
+                raise ValueError("Insufficient data coverage: more than 10% of stocks could not be evaluated.")
+        rows.sort(key=lambda row: (-row["probability"], row["symbol"]))
+        scan.append(json.dumps({"complete": True, "processed": processed, "failed": failed,
+            "eligible": len(rows), "picks": rows[:6]}, allow_nan=False)+"\n")
+        scan.expires_at = monotonic()+900
+    except Exception as exc:
+        logger.exception("Diamond scan failed")
+        scan.append(json.dumps({"scanError": str(exc) if isinstance(exc, ValueError) else "Diamond data unavailable. Try again."})+"\n")
+    finally:
+        compute_slots.release()
+
+diamond_scans = {}
+
+@app.post("/diamond-scan")
+async def diamond_scan(user: dict = Depends(verified_user)):
+    # Owner entitlement is independent of payment and Stripe availability.
+    if not has_owner_test_access(user) and DIAMOND_ENTITLEMENT not in await run_in_threadpool(active_price_ids, user["email"]):
+        raise HTTPException(403, "Diamond subscription required.")
+    cutoff = market_data_version(datetime.now(market_timezone))
+    for key, cached in list(diamond_scans.items()):
+        if cached.task.done() and (key != cutoff or cached.expires_at <= monotonic()):
+            del diamond_scans[key]
+    scan = diamond_scans.get(cutoff)
+    if scan is None:
+        if not compute_slots.acquire(blocking=False):
+            raise HTTPException(429, "Another scan is running. Please try again.")
+        scan = IndexScan()
+        diamond_scans[cutoff] = scan
+        scan.task = asyncio.create_task(compute_diamond(scan, cutoff))
+
+    async def stream():
+        position = 0
+        while True:
+            pending = scan.lines[position:]
+            if pending:
+                position += len(pending)
+                yield "".join(pending)
+                continue
+            if scan.task.done():
+                return
+            try:
+                await asyncio.wait_for(scan.updated.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                yield '{"heartbeat":true}\n'
+    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+class DiamondTrendRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=12)
+
+@app.post("/diamond-trend")
+def diamond_trend(inputs: DiamondTrendRequest, user: dict = Depends(verified_user)):
+    if not has_owner_test_access(user) and DIAMOND_ENTITLEMENT not in active_price_ids(user["email"]):
+        raise HTTPException(403, "Diamond subscription required.")
+    symbol = inputs.symbol.strip().upper().replace(".", "-")
+    try:
+        if symbol not in dict(index_members("sp500", int(clock() // 86400))):
+            raise HTTPException(400, "Select a current S&P 500 constituent.")
+        cutoff = market_data_version(datetime.now(market_timezone))
+        index = diamond_history("^GSPC", cutoff)
+        if index.empty or (cutoff - index.index[-1].date()).days > 4:
+            raise ValueError("Index data is stale.")
+        as_of = index.index[-1].date()
+        history = diamond_history(symbol, as_of)
+        if history.empty or history.index[-1].date() != as_of:
+            raise ValueError("Stock data is stale.")
+        return {"symbol": symbol, "asOf": as_of.isoformat(), **stock_trend(history)}
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Trend data unavailable. Try again.")
