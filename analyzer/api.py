@@ -353,25 +353,53 @@ def health():
 
 
 def analyze_symbol(symbol, inputs):
+    index = getattr(inputs, "index", None)
+    timezone, cutoff = premium_market_hours.get(index, (market_timezone, daily_data_cutoff))
+    now = datetime.now(timezone)
+    period_days = 365 if index == "forex" else 300
+    ticker = yf.Ticker(symbol)
     try:
-        period = "365d" if getattr(inputs, "index", None) == "forex" else "300d"
-        history = yf.Ticker(symbol).history(period=period, interval="1d", timeout=12, raise_errors=True)
+        history = ticker.history(
+            start=now.date() - timedelta(days=period_days),
+            end=now.date() + timedelta(days=1),
+            interval="1d", timeout=12, raise_errors=True,
+        )
     except Exception:
         raise HTTPException(503, "Market data unavailable. Try again.")
     if history.empty:
         raise HTTPException(422, "No market data for this symbol.")
-    timezone, cutoff = premium_market_hours.get(getattr(inputs, "index", None), (market_timezone, daily_data_cutoff))
-    now = datetime.now(timezone)
-    if getattr(inputs, "index", None) == "forex":
-        # Yahoo spot FX daily bars are timestamped by the vendor's exchange timezone.
-        market_date = now.astimezone(history.index.tz).date() if history.index.tz else now.date()
-        history = history[history.index.date < market_date]
-    elif now.time() < cutoff:
-        history = history[history.index.date < now.date()]
+    market_date = now.astimezone(history.index.tz).date() if history.index.tz else now.date()
+    history = history[history.index.date <= market_date]
+    session_is_open = index == "forex" or now.time() < cutoff
+    opening_time = time(9, 30) if index in {None, "sp500", "nasdaq100"} else time(9)
+    if index == "ftse100":
+        opening_time = time(8)
+    if session_is_open and now.weekday() < 5 and (index == "forex" or now.time() >= opening_time):
+        try:
+            intraday = ticker.history(period="1d", interval="5m", timeout=8, raise_errors=True)
+            if history.index.tz and intraday.index.tz:
+                intraday = intraday.tz_convert(history.index.tz)
+            intraday = intraday[intraday.index.date == market_date]
+            intraday = intraday.sort_index()[["Open", "High", "Low", "Close", "Volume"]].dropna()
+            if not intraday.empty:
+                current_bar = pd.DataFrame(
+                    [{
+                        "Open": intraday["Open"].iloc[0],
+                        "High": intraday["High"].max(),
+                        "Low": intraday["Low"].min(),
+                        "Close": intraday["Close"].iloc[-1],
+                        "Volume": intraday["Volume"].sum(),
+                    }],
+                    index=[intraday.index[-1].normalize()],
+                )
+                history = pd.concat([history[history.index.date < market_date], current_bar])
+        except Exception:
+            logger.info("Intraday market data unavailable for %s; using daily feed.", symbol)
+    partial_date = market_date if session_is_open else None
     try:
         result = analyze_history(
             history, inputs.threshold, inputs.iterations, inputs.depth,
-            inputs.learning_rate, inputs.direction,
+            inputs.learning_rate, inputs.direction, partial_date=partial_date,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc))
@@ -429,7 +457,7 @@ async def compute_index(scan, inputs):
                 line = json.dumps(row)
             scan.append(line + "\n")
         scan.append('{"complete":true}\n')
-        scan.expires_at = monotonic() + (300 if incomplete else 86400)
+        scan.expires_at = monotonic() + (300 if incomplete else 900)
     except Exception as exc:
         scan.append(json.dumps({"scanError": str(exc)}) + "\n")
     finally:
@@ -449,7 +477,11 @@ async def analyze_index(inputs: IndexRequest, plans: set[str] = Depends(analyzer
 
     timezone, cutoff = premium_market_hours.get(inputs.index, (market_timezone, daily_data_cutoff))
     now = datetime.now(timezone)
-    version = now.date() if inputs.index == "forex" else market_data_version(now, cutoff)
+    version = (
+        (now.date(), now.hour, now.minute // 5)
+        if now.weekday() < 5 and (inputs.index == "forex" or now.time() < cutoff)
+        else market_data_version(now, cutoff)
+    )
     key = (version, inputs.index, inputs.direction, inputs.threshold, inputs.iterations,
            inputs.depth, inputs.learning_rate)
     for cached_key, cached in list(index_scans.items()):
