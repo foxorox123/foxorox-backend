@@ -374,25 +374,30 @@ def analyze_symbol(symbol, inputs):
     opening_time = time(9, 30) if index in {None, "sp500", "nasdaq100"} else time(9)
     if index == "ftse100":
         opening_time = time(8)
-    if session_is_open and now.weekday() < 5 and (index == "forex" or now.time() >= opening_time):
+    latest_daily = history.index.max().date() if not history.empty else None
+    expected_date = market_data_version(now, cutoff)
+    should_refresh_today = session_is_open and now.weekday() < 5 and (
+        index == "forex" or now.time() >= opening_time
+    )
+    if should_refresh_today or latest_daily is None or latest_daily < expected_date:
         try:
-            intraday = ticker.history(period="1d", interval="5m", timeout=8, raise_errors=True)
+            intraday = ticker.history(period="5d", interval="5m", timeout=8, raise_errors=True)
             if history.index.tz and intraday.index.tz:
                 intraday = intraday.tz_convert(history.index.tz)
-            intraday = intraday[intraday.index.date == market_date]
             intraday = intraday.sort_index()[["Open", "High", "Low", "Close", "Volume"]].dropna()
             if not intraday.empty:
-                current_bar = pd.DataFrame(
-                    [{
-                        "Open": intraday["Open"].iloc[0],
-                        "High": intraday["High"].max(),
-                        "Low": intraday["Low"].min(),
-                        "Close": intraday["Close"].iloc[-1],
-                        "Volume": intraday["Volume"].sum(),
-                    }],
-                    index=[intraday.index[-1].normalize()],
-                )
-                history = pd.concat([history[history.index.date < market_date], current_bar])
+                missing_dates = intraday.index.date <= market_date
+                if latest_daily is not None:
+                    missing_dates &= intraday.index.date > latest_daily
+                intraday = intraday[missing_dates | (
+                    should_refresh_today & (intraday.index.date == market_date)
+                )]
+                if not intraday.empty:
+                    restored = intraday.groupby(intraday.index.normalize()).agg({
+                        "Open": "first", "High": "max", "Low": "min",
+                        "Close": "last", "Volume": "sum",
+                    })
+                    history = pd.concat([history[~history.index.isin(restored.index)], restored])
         except Exception:
             logger.info("Intraday market data unavailable for %s; using daily feed.", symbol)
     partial_date = market_date if session_is_open else None
@@ -403,7 +408,10 @@ def analyze_symbol(symbol, inputs):
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc))
-    return {"symbol": symbol, "direction": inputs.direction, "threshold": inputs.threshold, **result}
+    return {
+        "symbol": symbol, "direction": inputs.direction, "threshold": inputs.threshold,
+        "expectedSession": expected_date.isoformat(), **result,
+    }
 
 
 @app.post("/analyze")
