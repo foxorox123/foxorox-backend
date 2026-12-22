@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from model import analyze_history, daily_chart
 from diamond import forecast, clean, stock_trend, holding_plan, select_candidates
 from diamond_guard import filtered_regime
-from amber_model.strategy import scan as amber_strategy, WIG20_MEMBERS
+from amber_model.strategy import scan as amber_strategy, wig20_basket
 from refresh_ftse100 import refresh_members, latest_members
 
 firebase_app = firebase_admin.initialize_app(
@@ -391,7 +391,7 @@ def upgrade_plan(request: IncomingRequest, email: str = Depends(verified_email))
 
 @app.get("/health")
 def health():
-    return {"ok": True, "diamondVersion": "2.1", "amberVersion": "1.1-aggressive"}
+    return {"ok": True, "diamondVersion": "2.1", "amberVersion": "1.2-aggressive"}
 
 
 def analyze_symbol(symbol, inputs):
@@ -742,10 +742,18 @@ def amber_history(symbol, cutoff):
     return history
 
 def amber_members(index):
-    if index=="wig20":return WIG20_MEMBERS
     return index_members(index,int(clock()//86400))
 
-def amber_batch(symbols,cutoff):
+def wig20_latest_session(histories,cutoff,member_count):
+    counts={}
+    for frame in histories.values():
+        for day in set(frame.index.date):
+            if day<=cutoff and (cutoff-day).days<=4:counts[day]=counts.get(day,0)+1
+    dates=[day for day,count in counts.items() if count>=member_count*.9]
+    if not dates:raise ValueError("WIG20 completed-session coverage unavailable.")
+    return max(dates)
+
+def amber_batch(symbols,cutoff,require_exact=True):
     # Bounded batches; individual retry if the provider missed a symbol.
     try:
         table=yf.download(list(symbols), start=cutoff-timedelta(days=1100),end=cutoff+timedelta(days=1),
@@ -759,35 +767,44 @@ def amber_batch(symbols,cutoff):
             if frame.empty:raise ValueError("Missing quote")
             frame=clean(frame[frame.index.date<=cutoff])
             frame.index=pd.DatetimeIndex(frame.index.date)
-            if frame.empty or frame.index[-1].date()!=cutoff:raise ValueError("Stale quote")
+            if frame.empty or (require_exact and frame.index[-1].date()!=cutoff):raise ValueError("Stale quote")
         except Exception:
             try:frame=amber_history(symbol,cutoff)
             except Exception:continue
-        if not frame.empty and frame.index[-1].date()==cutoff and len(frame)>=100:out[symbol]=frame
+        if not frame.empty and (not require_exact or frame.index[-1].date()==cutoff) and len(frame)>=100:out[symbol]=frame
     return out
 
 async def compute_amber(scan,market,cutoff):
     try:
-        index=await run_in_threadpool(amber_history,AMBER_INDEX[market],cutoff)
-        if index.empty or (cutoff-index.index[-1].date()).days>4:raise ValueError("Index data is stale.")
-        as_of=index.index[-1].date()
         members=await run_in_threadpool(amber_members,market)
+        proxy=market=="wig20" and not (os.getenv("AMBER_WIG20_INDEX_FILE") or os.getenv("AMBER_WIG20_INDEX_URL"))
+        index=None
+        if not proxy:
+            index=await run_in_threadpool(amber_history,AMBER_INDEX[market],cutoff)
+            if index.empty or (cutoff-index.index[-1].date()).days>4:raise ValueError("Index data is stale.")
+        as_of=index.index[-1].date() if index is not None else cutoff
         scan.append(json.dumps({"total":len(members),"asOf":as_of.isoformat(),"index":market,"stage":"Fetching completed daily bars"})+"\n")
         histories={}
         for i in range(0,len(members),25):
             batch=members[i:i+25]
-            histories.update(await run_in_threadpool(amber_batch,[symbol for symbol,_ in batch],as_of))
+            histories.update(await run_in_threadpool(amber_batch,[symbol for symbol,_ in batch],as_of,not proxy))
             done=min(i+25,len(members))
             scan.append(json.dumps({"processed":done,"failed":done-len(histories)})+"\n")
+        if proxy:
+            as_of=wig20_latest_session(histories,cutoff,len(members))
+            histories={symbol:frame.loc[frame.index.date<=as_of] for symbol,frame in histories.items() if as_of in set(frame.index.date)}
+            index=await run_in_threadpool(wig20_basket,histories,len(members))
+            if index.index[-1].date()!=as_of:raise ValueError("WIG20 basket data is stale.")
         failed=len(members)-len(histories)
         if failed>len(members)*.1:raise ValueError("Insufficient data coverage: more than 10% of constituents are unavailable.")
+        scan.append(json.dumps({"asOf":as_of.isoformat(),"indexSource":"WIG20 constituent basket (equal-weight adjusted closes; not official index)" if proxy else "Official index series","failed":failed})+"\n")
         scan.append(json.dumps({"stage":"Training six directional models and reconstructing the adaptive threshold"})+"\n")
         loop=asyncio.get_running_loop()
         def progress(n):
             loop.call_soon_threadsafe(scan.append,json.dumps({"trainingCycles":n})+"\n")
         result=await run_in_threadpool(amber_strategy,index,histories,market,progress)
         names=dict(members)
-        for row in result["picks"]:
+        for row in result["picks"]+result["watchlist"]:
             row["company"]=names[row["symbol"]]
             row["chart"]=daily_chart(histories[row["symbol"]])
         scan.append(json.dumps({"complete":True,"stage":"Complete","processed":len(members),"failed":failed,**result},allow_nan=False)+"\n")
@@ -841,11 +858,15 @@ def amber_monitor(inputs:AmberMonitor,user:dict=Depends(verified_user)):
         raise HTTPException(422,"Use distinct positions with total original capital weights no greater than 100%.")
     members=dict(amber_members(inputs.index))
     cutoff=amber_cutoff(inputs.index)
-    try:index=amber_history(AMBER_INDEX[inputs.index],cutoff)
+    try:
+        if inputs.index=="wig20" and not (os.getenv("AMBER_WIG20_INDEX_FILE") or os.getenv("AMBER_WIG20_INDEX_URL")):
+            as_of=wig20_latest_session(amber_batch(members,cutoff,False),cutoff,len(members))
+        else:
+            index=amber_history(AMBER_INDEX[inputs.index],cutoff)
+            if index.empty or (cutoff-index.index[-1].date()).days>4:raise ValueError("Index data is stale.")
+            as_of=index.index[-1].date()
     except ValueError as exc:raise HTTPException(503,str(exc)) from None
     except Exception:raise HTTPException(503,"Index data unavailable.") from None
-    if index.empty or (cutoff-index.index[-1].date()).days>4:raise HTTPException(503,"Index data unavailable.")
-    as_of=index.index[-1].date()
     pnl=0.;rows=[]
     for p in inputs.positions:
         if p.symbol not in members:raise HTTPException(422,"Use current index constituents.")

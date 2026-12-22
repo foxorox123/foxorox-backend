@@ -5,8 +5,20 @@ import pandas as pd
 from threadpoolctl import threadpool_limits
 from . import roll,theil_sen,logistic,expected_value,adaptive,parkinson,kelly
 H=np.arange(1,7)
-WIG20_MEMBERS=(("PKO.WA","PKO BP"),("PKN.WA","Orlen"),("ALE.WA","Allegro"),("PEO.WA","Pekao"),("PZU.WA","PZU"),("LPP.WA","LPP"),("KGH.WA","KGHM"),("EBP.WA","Erste Bank Polska"),("MBK.WA","mBank"),("CDR.WA","CD Projekt"),("DNP.WA","Dino"),("ZAB.WA","Żabka"),("PGE.WA","PGE"),("ALR.WA","Alior Bank"),("KTY.WA","Grupa Kęty"),("PCO.WA","Pepco"),("TPE.WA","Tauron"),("BDX.WA","Budimex"),("MDV.WA","Modivo"),("KRU.WA","Kruk"))
-# KGHM's Yahoo Finance symbol is KGH.WA. GPW Benchmark composition effective 18 Dec 2026.
+# WIG20 uses the shared Premium constituent list and Yahoo daily closes.
+def wig20_basket(histories,member_count=20):
+    """Equal-weight adjusted-close return proxy, not the official index."""
+    prices=pd.DataFrame({symbol:frame.Close for symbol,frame in histories.items()}).sort_index()
+    min_coverage=int(np.ceil(member_count*.8))
+    prices=prices.loc[prices.notna().sum(axis=1)>=min_coverage]
+    returns=prices.pct_change(fill_method=None)
+    daily=returns.mean(axis=1).where(returns.notna().sum(axis=1)>=min_coverage)
+    missing=np.flatnonzero(daily.isna().to_numpy())
+    first=int(missing[-1])+1 if len(missing) else 0
+    daily=daily.iloc[first:]
+    if len(daily)<360:raise ValueError("Insufficient WIG20 basket history with at least 80% coverage.")
+    return pd.DataFrame({"Close":100*(1+daily).cumprod()})
+
 def prepare(index,histories):
     dates=index.index; names=list(histories); n=len(dates); ns=len(names)
     ix=np.log(index.Close).to_numpy()[:,None]; islope,_=theil_sen.trend(ix,63)
@@ -90,14 +102,26 @@ def scan(index,histories,market,progress=lambda n:None):
             tau=adaptive.update(tau,s['accept'])
             if n%8==0:progress(n+1)
         models,m=fit(d,t);s=score(d,t,predict(d,t,models),m,tau,market)
-        picks=[];symbols=list(histories)
-        for j,weight in zip(s['selected'],s['weights']):
-            if weight<=1e-8:continue
-            k=int(s['k'][j])
-            picks.append(dict(symbol=symbols[j],direction="bullish" if s['side'][j]>0 else "bearish",sessions=k+1,
+        picks=[];watchlist=[];symbols=list(histories)
+        def row(j,k,weight,signal,reason):
+            return dict(symbol=symbols[j],direction="bullish" if s['side'][j]>0 else "bearish",sessions=k+1,
                 probability=round(float(s['probability'][j,k])*100,2),expectedValue=round(float(s['ev'][j,k])*100,3),
                 modelWeight=float(np.floor(float(weight)*100000)/1000),lastClose=float(d['c'][t,j]),trend=round(float(np.expm1(d['slope'][t,j])*100),4),
-                horizons=[dict(sessions=h+1,score=round(float(s['probability'][j,h])*100,2),ev=round(float(s['ev'][j,h])*100,3)) for h in range(6)]))
-        return dict(picks=picks,eligible=int(s['valid'].sum()),marketDirection={-1:"bearish",0:"neutral",1:"bullish"}[s['ms']],
+                signal=signal,reason=reason,
+                horizons=[dict(sessions=h+1,score=round(float(s['probability'][j,h])*100,2),ev=round(float(s['ev'][j,h])*100,3)) for h in range(6)])
+        active=set()
+        for j,weight in zip(s['selected'],s['weights']):
+            if weight<=1e-8:continue
+            k=int(s['k'][j]);active.add(j)
+            picks.append(row(j,k,weight,"entry","Passed market, liquidity and adaptive EV filters"))
+        usable=np.isfinite(s['ev']).all(1)&np.isfinite(s['probability']).all(1)&np.isfinite(d['c'][t])&np.isfinite(d['slope'][t])&(s['side']!=0)
+        best_h=np.where(np.isfinite(s['ev']),s['ev'],-np.inf).argmax(1)
+        candidates=sorted((j for j in range(len(symbols)) if usable[j] and j not in active),
+                          key=lambda j:(not bool(s['valid'][j]),-float(s['ev'][j,best_h[j]])))
+        for j in candidates[:max(0,6-len(picks))]:
+            k=int(best_h[j])
+            reason=("EV below adaptive entry threshold" if s['ev'][j,k]<=tau else "Not allocated to the model portfolio") if s['valid'][j] else "Market direction, trend or liquidity filter not passed"
+            watchlist.append(row(j,k,0,"watch",reason))
+        return dict(picks=picks,watchlist=watchlist,eligible=int(s['valid'].sum()),marketDirection={-1:"bearish",0:"neutral",1:"bullish"}[s['ms']],
             threshold=round(float(tau)*100,4),exposure=round(sum(x['modelWeight'] for x in picks),3),portfolioStop=3,
             currency="PLN" if market=="wig20" else "USD",referenceCapital=400000 if market=="wig20" else 100000)
