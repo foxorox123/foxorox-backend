@@ -68,3 +68,37 @@ def forecast(history, direction):
     model.fit(x, y)
     return {"probability": round(float(model.predict_proba(bars.iloc[[-1]])[0,1])*100,2),
             **stats}
+
+def holding_training_data(bars, direction, horizon):
+    if direction not in ("long", "short") or horizon not in range(1, 7):
+        raise ValueError("Invalid holding horizon or direction")
+    entry = bars.Open.shift(-1)
+    exit_ = bars.Close.shift(-horizon)
+    target = (exit_ > entry) if direction == "long" else (exit_ < entry)
+    return bars.iloc[:-horizon], target.iloc[:-horizon].astype(int)
+
+
+def holding_plan(history, direction, six_session_score):
+    """Directional confidence by exit horizon, not a calibrated survival probability."""
+    bars = clean(history)
+    if len(bars) < 100:
+        raise ValueError("100 completed sessions required")
+    if direction not in ("long", "short"):
+        raise ValueError("Invalid holding direction")
+    horizons = []
+    for h in range(1, 7):
+        score = None
+        if h == 6:
+            score = float(six_session_score)
+        else:
+            x, y = holding_training_data(bars, direction, h)
+            if y.nunique() == 2:
+                model = CatBoostClassifier(iterations=100, depth=6, learning_rate=.08,
+                    random_seed=0, thread_count=1, verbose=False, allow_writing_files=False)
+                model.fit(x, y)
+                score = round(float(model.predict_proba(bars.iloc[[-1]])[0, 1]) * 100, 2)
+        horizons.append({"sessions": h, "score": score})
+    candidates = [r for r in horizons if r["score"] is not None and r["score"] > 50]
+    preferred = max(candidates, key=lambda r: (r["score"], -r["sessions"])) if candidates else None
+    return {"horizons": horizons, "preferredSessions": preferred["sessions"] if preferred else None,
+            "preferredScore": preferred["score"] if preferred else None, "calibrated": False}

@@ -28,7 +28,8 @@ from firebase_admin import auth, credentials
 from pydantic import BaseModel, Field
 
 from model import analyze_history, daily_chart
-from diamond import regime, forecast, clean, stock_trend
+from diamond import forecast, clean, stock_trend, holding_plan
+from diamond_guard import filtered_regime
 from refresh_ftse100 import refresh_members, latest_members
 
 firebase_app = firebase_admin.initialize_app(
@@ -365,7 +366,7 @@ def upgrade_plan(request: IncomingRequest, email: str = Depends(verified_email))
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "diamondVersion": "2.0"}
 
 
 def analyze_symbol(symbol, inputs):
@@ -552,11 +553,12 @@ async def compute_diamond(scan, cutoff):
         if index.empty or (cutoff - index.index[-1].date()).days > 4:
             raise ValueError("Index data is stale.")
         as_of = index.index[-1].date()
-        market = await run_in_threadpool(regime, index)
+        market = await run_in_threadpool(filtered_regime, index)
         members = await run_in_threadpool(index_members, "sp500", int(clock() // 86400))
         direction = {"long": "bullish", "short": "bearish", "neutral": "neutral"}[market["direction"]]
         scan.append(json.dumps({"total": len(members), "market": {**market, "direction": direction}, "asOf": as_of.isoformat()})+"\n")
         rows, failed, processed, eligible = [], 0, 0, 0
+        picked_history = {}
         if market["direction"] != "neutral":
             for symbol, company in members:
                 try:
@@ -570,9 +572,11 @@ async def compute_diamond(scan, cutoff):
                         # Keep only six charts, using exactly the history fed to the model.
                         if len(rows) < 6 or (-candidate["probability"], symbol) < (-rows[-1]["probability"], rows[-1]["symbol"]):
                             candidate["chart"] = daily_chart(history)
+                            picked_history[symbol] = history
                             rows.append(candidate)
                             rows.sort(key=lambda row: (-row["probability"], row["symbol"]))
                             del rows[6:]
+                            picked_history = {r["symbol"]: picked_history[r["symbol"]] for r in rows}
                 except Exception:
                     failed += 1
                 processed += 1
@@ -581,6 +585,13 @@ async def compute_diamond(scan, cutoff):
             if failed > len(members)*.1:
                 raise ValueError("Insufficient data coverage: more than 10% of stocks could not be evaluated.")
         rows.sort(key=lambda row: (-row["probability"], row["symbol"]))
+        # Only fit extra holding horizons for the final ranked six; preserve six-session ranking.
+        for row in rows:
+            try:
+                row["holdingPlan"] = await run_in_threadpool(holding_plan, picked_history[row["symbol"]], market["direction"], row["probability"])
+            except Exception:
+                logger.exception("Diamond holding plan unavailable for %s", row["symbol"])
+                row["holdingPlan"] = None
         scan.append(json.dumps({"complete": True, "processed": processed, "failed": failed,
             "eligible": eligible, "picks": rows}, allow_nan=False)+"\n")
         scan.expires_at = monotonic()+900

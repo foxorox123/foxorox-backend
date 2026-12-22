@@ -2,7 +2,8 @@ import unittest
 import numpy as np
 import pandas as pd
 from model import daily_chart
-from diamond import clean, regime, forecast, stock_trend, training_data
+from diamond import clean, regime, forecast, stock_trend, training_data, holding_plan, holding_training_data
+from diamond_guard import filtered_regime
 
 def bars(close):
     return pd.DataFrame({"Open": close, "High":close*1.01, "Low":close*.99,
@@ -39,6 +40,31 @@ class DiamondTests(unittest.TestCase):
         result=forecast(b,"long")
         self.assertTrue(0<=result["probability"]<=100)
         self.assertAlmostEqual(result["slope"],np.expm1(.01)*100,places=7)
+
+
+class Diamond2Tests(unittest.TestCase):
+    def test_reversal_blocks_short(self):
+        b=bars(100*np.exp(-np.arange(100)*.003))
+        b.iloc[-2:,:4]=b.iloc[-2:,:4].mul([1.035,1.08],axis=0)
+        self.assertEqual(regime(b)["direction"],"short")
+        self.assertEqual(filtered_regime(b)["direction"],"neutral")
+    def test_original_trend(self):
+        self.assertEqual(filtered_regime(bars(np.exp(np.arange(100)*.001)))["direction"],"long")
+        self.assertEqual(filtered_regime(bars(np.exp(-np.arange(100)*.001)))["direction"],"short")
+    def test_horizon_labels(self):
+        b=bars(np.arange(100)+1.)
+        for h in range(1,7):
+            x,y=holding_training_data(b,"long",h)
+            self.assertEqual(len(x),100-h)
+            self.assertEqual(x.index[-1],b.index[-h-1])
+    def test_holding_plan(self):
+        rng=np.random.default_rng(42)
+        b=bars(100*np.exp(np.cumsum(rng.normal(0,.025,160))))
+        plan=holding_plan(b,"long",73.5)
+        self.assertEqual([r["sessions"] for r in plan["horizons"]],list(range(1,7)))
+        self.assertEqual(plan["horizons"][-1]["score"],73.5)
+        self.assertFalse(plan["calibrated"])
+        self.assertTrue(all(r["score"] is None or 0<=r["score"]<=100 for r in plan["horizons"]))
 
 if __name__ == "__main__":
     unittest.main()
