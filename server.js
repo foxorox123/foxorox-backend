@@ -40,6 +40,7 @@ const priceIds = {
 };
 
 require("./diamond-billing").installDiamondBilling(app, admin.auth(), stripe);
+require("./amber-billing").installAmberBilling(app, admin.auth(), stripe);
 require("./account-billing").installAccountBilling(app, admin.auth(), stripe, priceIds);
 
 app.post("/create-checkout-session", async (req, res) => {
