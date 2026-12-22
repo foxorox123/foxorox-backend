@@ -689,7 +689,7 @@ def diamond_trend(inputs: DiamondTrendRequest, user: dict = Depends(verified_use
 
 
 # Amber is an independent subscription and compute path. No automated execution.
-AMBER_INDEX = {"sp500":"^GSPC","nasdaq100":"^NDX","wig20":"WIG20.WA"}
+AMBER_INDEX = {"sp500":"^GSPC","nasdaq100":"^NDX","wig20":"WIG20_PRICE_INDEX"}
 amber_scans = {}
 
 class AmberRequest(BaseModel):
@@ -704,6 +704,32 @@ def amber_cutoff(index):
     return market_data_version(datetime.now(timezone),cutoff)
 
 def amber_history(symbol, cutoff):
+    if symbol == "WIG20_PRICE_INDEX":
+        # The Yahoo WIG20.WA listing is not the official price index.
+        # An authorized daily CSV feed or file can be configured by the operator.
+        file_path=os.getenv("AMBER_WIG20_INDEX_FILE", "").strip()
+        url=os.getenv("AMBER_WIG20_INDEX_URL", "").strip()
+        if not file_path and not url:
+            raise ValueError("WIG20 is pending an official historical index data feed. US markets remain available.")
+        try:
+            if file_path:
+                history=pd.read_csv(file_path)
+            else:
+                if not url.startswith("https://"):raise ValueError("HTTPS required")
+                token=os.getenv("AMBER_WIG20_INDEX_TOKEN", "").strip()
+                req=Request(url,headers={"Authorization":"Bearer "+token} if token else {})
+                with urlopen(req,timeout=15) as handle:
+                    history=pd.read_csv(handle)
+            history.columns=history.columns.str.strip().str.lower()
+            history=history.rename(columns={"close":"Close"})
+            history.index=pd.DatetimeIndex(pd.to_datetime(history["date"],errors="raise")).normalize()
+            history["Close"]=pd.to_numeric(history["Close"],errors="raise")
+            history=history.loc[~history.index.duplicated(keep="last")].sort_index().dropna(subset=["Close"])
+            history=history[(history.index.date<=cutoff)&(history.index.date>=cutoff-timedelta(days=1100))&(history.Close>0)]
+            if len(history)<360:raise ValueError("Insufficient index history")
+            return history[["Close"]]
+        except Exception:
+            raise ValueError("Official WIG20 historical feed is unavailable or invalid.") from None
     history=yf.Ticker(symbol).history(start=cutoff-timedelta(days=1100),end=cutoff+timedelta(days=1),
         interval="1d",auto_adjust=True,timeout=12,raise_errors=True)
     history=history[history.index.date<=cutoff]
@@ -815,7 +841,9 @@ def amber_monitor(inputs:AmberMonitor,user:dict=Depends(verified_user)):
         raise HTTPException(422,"Use distinct positions with total original capital weights no greater than 100%.")
     members=dict(amber_members(inputs.index))
     cutoff=amber_cutoff(inputs.index)
-    index=amber_history(AMBER_INDEX[inputs.index],cutoff)
+    try:index=amber_history(AMBER_INDEX[inputs.index],cutoff)
+    except ValueError as exc:raise HTTPException(503,str(exc)) from None
+    except Exception:raise HTTPException(503,"Index data unavailable.") from None
     if index.empty or (cutoff-index.index[-1].date()).days>4:raise HTTPException(503,"Index data unavailable.")
     as_of=index.index[-1].date()
     pnl=0.;rows=[]
