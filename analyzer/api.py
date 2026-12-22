@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from model import analyze_history, daily_chart
 from diamond import forecast, clean, stock_trend, holding_plan, select_candidates
 from diamond_guard import filtered_regime
+from amber_model.strategy import scan as amber_strategy, WIG20_MEMBERS
 from refresh_ftse100 import refresh_members, latest_members
 
 firebase_app = firebase_admin.initialize_app(
@@ -251,6 +252,21 @@ def active_subscriptions(email):
 
 DIAMOND_KEY = "foxorox_diamond_monthly_v1"
 DIAMOND_ENTITLEMENT = "diamond_entitlement"
+AMBER_ENTITLEMENT = "amber_aggressive_entitlement"
+AMBER_KEY = "foxorox_amber_aggressive_monthly_v1"
+
+def is_amber_price(price):
+    recurring = price.get("recurring") or {}
+    return (price.get("lookup_key") == AMBER_KEY and price.get("currency") == "usd"
+            and price.get("unit_amount") == 79900 and recurring.get("interval") == "month"
+            and recurring.get("interval_count") == 1)
+
+def has_amber_grant(user):
+    # Existing verified owner test account, and optionally a single separately configured verified email.
+    email_hash = os.getenv("AMBER_OWNER_EMAIL_SHA256", "").strip()
+    email = user.get("email", "").lower().strip()
+    return has_owner_test_access(user) or bool(email and email_hash and sha256(email.encode()).hexdigest() == email_hash)
+
 
 def is_diamond_price(price):
     recurring = price.get("recurring") or {}
@@ -266,6 +282,8 @@ def active_price_ids(email):
                 prices.add(item.price.id)
                 if is_diamond_price(item.price):
                     prices.add(DIAMOND_ENTITLEMENT)
+                if is_amber_price(item.price):
+                    prices.add(AMBER_ENTITLEMENT)
         return prices
     except stripe.StripeError:
         raise HTTPException(503, "Subscription check unavailable. Try again.")
@@ -282,10 +300,12 @@ def account_price_ids(email, has_test_access):
 
 def analyzer_plan(user: dict = Depends(verified_user)):
     has_test_access = has_owner_test_access(user)
-    prices = account_price_ids(user["email"], has_test_access)
+    prices = account_price_ids(user["email"], has_test_access or has_amber_grant(user))
     plans = {"premium", "diamond"} if has_test_access else set()
     if DIAMOND_ENTITLEMENT in prices:
         plans.update({"premium", "diamond"})
+    if has_amber_grant(user) or AMBER_ENTITLEMENT in prices:
+        plans.add("amber")
     if prices & premium_prices:
         plans.add("premium")
     if prices & allowed_prices:
@@ -301,7 +321,7 @@ def analyzer_plan(user: dict = Depends(verified_user)):
 def my_plans(response: Response, user: dict = Depends(verified_user)):
     response.headers["Cache-Control"] = "private, no-store"
     has_test_access = has_owner_test_access(user)
-    prices = account_price_ids(user["email"], has_test_access)
+    prices = account_price_ids(user["email"], has_test_access or has_amber_grant(user))
     labels = [
         ("Basic 3-Day", basic_three_day_prices),
         ("Basic Monthly", {"price_1RiZxFJ4fqnNjw0F5z3SCLsX"}),
@@ -311,6 +331,7 @@ def my_plans(response: Response, user: dict = Depends(verified_user)):
         ("Global Yearly", {"price_1Ria1PJ4fqnNjw0FxoFy0z6Q"}),
         ("Forex Monthly", {forex_price}),
         ("Diamond Monthly", {DIAMOND_ENTITLEMENT}),
+        ("Amber Aggressive Monthly", {AMBER_ENTITLEMENT}),
     ]
     listed_prices = set().union(*(ids for _, ids in labels))
     if prices & (allowed_prices - listed_prices):
@@ -321,7 +342,11 @@ def my_plans(response: Response, user: dict = Depends(verified_user)):
     if has_test_access:
         plans.append("Admin Test Access")
         plans.append("Diamond (Admin Access)")
-    return {"plans": plans, "diamond": has_test_access or DIAMOND_ENTITLEMENT in prices}
+    if has_amber_grant(user):
+        plans.append("Amber Aggressive (Admin Access)")
+    return {"plans": plans, "diamond": has_test_access or DIAMOND_ENTITLEMENT in prices,
+            "amber": has_amber_grant(user) or AMBER_ENTITLEMENT in prices,
+            "standard": bool(has_test_access or DIAMOND_ENTITLEMENT in prices or prices & (allowed_prices | premium_prices | {forex_price}))}
 
 
 @app.post("/upgrade-plan")
@@ -366,7 +391,7 @@ def upgrade_plan(request: IncomingRequest, email: str = Depends(verified_email))
 
 @app.get("/health")
 def health():
-    return {"ok": True, "diamondVersion": "2.1"}
+    return {"ok": True, "diamondVersion": "2.1", "amberVersion": "1.1-aggressive"}
 
 
 def analyze_symbol(symbol, inputs):
@@ -662,3 +687,146 @@ def diamond_trend(inputs: DiamondTrendRequest, user: dict = Depends(verified_use
     except Exception:
         raise HTTPException(503, "Trend data unavailable. Try again.")
 
+
+# Amber is an independent subscription and compute path. No automated execution.
+AMBER_INDEX = {"sp500":"^GSPC","nasdaq100":"^NDX","wig20":"WIG20.WA"}
+amber_scans = {}
+
+class AmberRequest(BaseModel):
+    index: Literal["sp500", "nasdaq100", "wig20"]
+
+def amber_authorized(user):
+    if not has_amber_grant(user) and AMBER_ENTITLEMENT not in active_price_ids(user["email"]):
+        raise HTTPException(403,"Amber Aggressive subscription required.")
+
+def amber_cutoff(index):
+    timezone, cutoff = premium_market_hours.get(index, (market_timezone,daily_data_cutoff))
+    return market_data_version(datetime.now(timezone),cutoff)
+
+def amber_history(symbol, cutoff):
+    history=yf.Ticker(symbol).history(start=cutoff-timedelta(days=1100),end=cutoff+timedelta(days=1),
+        interval="1d",auto_adjust=True,timeout=12,raise_errors=True)
+    history=history[history.index.date<=cutoff]
+    if symbol in AMBER_INDEX.values():
+        history=history.sort_index().dropna(subset=["Close"])
+        history=history[history.Close>0]
+    else:
+        history=clean(history)
+    history.index=pd.DatetimeIndex(history.index.date)
+    return history
+
+def amber_members(index):
+    if index=="wig20":return WIG20_MEMBERS
+    return index_members(index,int(clock()//86400))
+
+def amber_batch(symbols,cutoff):
+    # Bounded batches; individual retry if the provider missed a symbol.
+    try:
+        table=yf.download(list(symbols), start=cutoff-timedelta(days=1100),end=cutoff+timedelta(days=1),
+            interval="1d",auto_adjust=True,threads=4,group_by="ticker",timeout=12,progress=False)
+    except Exception:
+        table=pd.DataFrame()
+    out={}
+    for symbol in symbols:
+        try:
+            frame=table[symbol] if isinstance(table.columns,pd.MultiIndex) and symbol in table.columns.get_level_values(0) else table if len(symbols)==1 else pd.DataFrame()
+            if frame.empty:raise ValueError("Missing quote")
+            frame=clean(frame[frame.index.date<=cutoff])
+            frame.index=pd.DatetimeIndex(frame.index.date)
+            if frame.empty or frame.index[-1].date()!=cutoff:raise ValueError("Stale quote")
+        except Exception:
+            try:frame=amber_history(symbol,cutoff)
+            except Exception:continue
+        if not frame.empty and frame.index[-1].date()==cutoff and len(frame)>=100:out[symbol]=frame
+    return out
+
+async def compute_amber(scan,market,cutoff):
+    try:
+        index=await run_in_threadpool(amber_history,AMBER_INDEX[market],cutoff)
+        if index.empty or (cutoff-index.index[-1].date()).days>4:raise ValueError("Index data is stale.")
+        as_of=index.index[-1].date()
+        members=await run_in_threadpool(amber_members,market)
+        scan.append(json.dumps({"total":len(members),"asOf":as_of.isoformat(),"index":market,"stage":"Fetching completed daily bars"})+"\n")
+        histories={}
+        for i in range(0,len(members),25):
+            batch=members[i:i+25]
+            histories.update(await run_in_threadpool(amber_batch,[symbol for symbol,_ in batch],as_of))
+            done=min(i+25,len(members))
+            scan.append(json.dumps({"processed":done,"failed":done-len(histories)})+"\n")
+        failed=len(members)-len(histories)
+        if failed>len(members)*.1:raise ValueError("Insufficient data coverage: more than 10% of constituents are unavailable.")
+        scan.append(json.dumps({"stage":"Training six directional models and reconstructing the adaptive threshold"})+"\n")
+        loop=asyncio.get_running_loop()
+        def progress(n):
+            loop.call_soon_threadsafe(scan.append,json.dumps({"trainingCycles":n})+"\n")
+        result=await run_in_threadpool(amber_strategy,index,histories,market,progress)
+        names=dict(members)
+        for row in result["picks"]:
+            row["company"]=names[row["symbol"]]
+            row["chart"]=daily_chart(histories[row["symbol"]])
+        scan.append(json.dumps({"complete":True,"stage":"Complete","processed":len(members),"failed":failed,**result},allow_nan=False)+"\n")
+        scan.expires_at=monotonic()+900
+    except Exception as exc:
+        logger.exception("Amber scan failed")
+        scan.append(json.dumps({"scanError":str(exc) if isinstance(exc,ValueError) else "Amber data unavailable. Try again."})+"\n")
+    finally:compute_slots.release()
+
+@app.post("/amber-scan")
+async def amber_scan(inputs:AmberRequest,user:dict=Depends(verified_user)):
+    await run_in_threadpool(amber_authorized,user)
+    cutoff=amber_cutoff(inputs.index)
+    for key,cached in list(amber_scans.items()):
+        if cached.task.done() and cached.expires_at<=monotonic():del amber_scans[key]
+    key=(inputs.index,cutoff)
+    scan=amber_scans.get(key)
+    if scan is None:
+        if not compute_slots.acquire(blocking=False):raise HTTPException(429,"Another scan is running. Please try again.")
+        scan=IndexScan()
+        amber_scans[key]=scan
+        scan.task=asyncio.create_task(compute_amber(scan,inputs.index,cutoff))
+    async def stream():
+        position=0
+        while True:
+            pending=scan.lines[position:]
+            if pending:
+                position+=len(pending)
+                yield "".join(pending)
+                continue
+            if scan.task.done():return
+            try:await asyncio.wait_for(scan.updated.wait(),timeout=10)
+            except asyncio.TimeoutError:yield '{"heartbeat":true}\n'
+    return StreamingResponse(stream(),media_type="application/x-ndjson",headers={"Cache-Control":"no-store"})
+
+class AmberPosition(BaseModel):
+    symbol:str=Field(min_length=1,max_length=20)
+    side:Literal["bullish","bearish"]
+    entryPrice:float=Field(gt=0,allow_inf_nan=False)
+    weight:float=Field(gt=0,le=100,allow_inf_nan=False)
+    # Enter the actual completed exit fill for closed holdings; costs included by user.
+    exitPrice:float|None=Field(default=None,gt=0,allow_inf_nan=False)
+    costPercent:float=Field(default=0,ge=0,le=100,allow_inf_nan=False)
+class AmberMonitor(AmberRequest):
+    positions:list[AmberPosition]=Field(min_length=1,max_length=6)
+
+@app.post("/amber-monitor")
+def amber_monitor(inputs:AmberMonitor,user:dict=Depends(verified_user)):
+    amber_authorized(user)
+    if sum(p.weight for p in inputs.positions)>100.001 or len({p.symbol for p in inputs.positions})!=len(inputs.positions):
+        raise HTTPException(422,"Use distinct positions with total original capital weights no greater than 100%.")
+    members=dict(amber_members(inputs.index))
+    cutoff=amber_cutoff(inputs.index)
+    index=amber_history(AMBER_INDEX[inputs.index],cutoff)
+    if index.empty or (cutoff-index.index[-1].date()).days>4:raise HTTPException(503,"Index data unavailable.")
+    as_of=index.index[-1].date()
+    pnl=0.;rows=[]
+    for p in inputs.positions:
+        if p.symbol not in members:raise HTTPException(422,"Use current index constituents.")
+        if p.exitPrice is None:
+            bars=amber_history(p.symbol,as_of)
+            if bars.empty or bars.index[-1].date()!=as_of:raise HTTPException(503,"Missing completed closing price.")
+            price=float(bars.Close.iloc[-1])
+        else:price=p.exitPrice
+        ret=(1 if p.side=="bullish" else -1)*(price/p.entryPrice-1)*100-p.costPercent
+        pnl+=p.weight/100*ret
+        rows.append({"symbol":p.symbol,"mark":price,"returnPercent":ret,"closed":p.exitPrice is not None})
+    return {"asOf":as_of.isoformat(),"returnPercent":pnl,"stopTriggered":pnl<=-3,"positions":rows}
