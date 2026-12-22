@@ -102,3 +102,12 @@ def holding_plan(history, direction, six_session_score):
     preferred = max(candidates, key=lambda r: (r["score"], -r["sessions"])) if candidates else None
     return {"horizons": horizons, "preferredSessions": preferred["sessions"] if preferred else None,
             "preferredScore": preferred["score"] if preferred else None, "calibrated": False}
+
+
+def select_candidates(rows, strong_trend=False):
+    """In reversal-guard mode, restrict candidates to the strongest trend quartile."""
+    from math import ceil
+    pool = list(rows)
+    if strong_trend:
+        pool = sorted(pool, key=lambda row: (-abs(row["slope"]), row["symbol"]))[:max(6, ceil(len(pool) * .25))]
+    return sorted(pool, key=lambda row: (-row["probability"], row["symbol"]))[:6], len(pool)

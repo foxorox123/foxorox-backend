@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 import pandas as pd
 from model import daily_chart
-from diamond import clean, regime, forecast, stock_trend, training_data, holding_plan, holding_training_data
+from diamond import clean, regime, forecast, stock_trend, training_data, holding_plan, holding_training_data, select_candidates
 from diamond_guard import filtered_regime
 
 def bars(close):
@@ -66,5 +66,21 @@ class Diamond2Tests(unittest.TestCase):
         self.assertFalse(plan["calibrated"])
         self.assertTrue(all(r["score"] is None or 0<=r["score"]<=100 for r in plan["horizons"]))
 
+class NeutralSelectionTests(unittest.TestCase):
+    def test_strong_quartile_then_model_rank(self):
+        rows=[{"symbol":str(i), "slope":-i, "probability":100-i} for i in range(1,41)]
+        picked,pool=select_candidates(rows,True)
+        self.assertEqual(pool,10)
+        self.assertEqual([x["symbol"] for x in picked],["31","32","33","34","35","36"])
+        regular,_=select_candidates(rows,False)
+        self.assertEqual([x["symbol"] for x in regular],["1","2","3","4","5","6"])
+    def test_bullish_and_small_pool(self):
+        rows=[{"symbol":str(i),"slope":i,"probability":i} for i in range(1,9)]
+        p,n=select_candidates(rows,True)
+        self.assertEqual(n,6)
+        self.assertEqual([x["symbol"] for x in p],["8","7","6","5","4","3"])
+        self.assertEqual(select_candidates([],True),([],0))
+
 if __name__ == "__main__":
     unittest.main()
+

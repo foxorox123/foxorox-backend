@@ -28,7 +28,7 @@ from firebase_admin import auth, credentials
 from pydantic import BaseModel, Field
 
 from model import analyze_history, daily_chart
-from diamond import forecast, clean, stock_trend, holding_plan
+from diamond import forecast, clean, stock_trend, holding_plan, select_candidates
 from diamond_guard import filtered_regime
 from refresh_ftse100 import refresh_members, latest_members
 
@@ -366,7 +366,7 @@ def upgrade_plan(request: IncomingRequest, email: str = Depends(verified_email))
 
 @app.get("/health")
 def health():
-    return {"ok": True, "diamondVersion": "2.0"}
+    return {"ok": True, "diamondVersion": "2.1"}
 
 
 def analyze_symbol(symbol, inputs):
@@ -555,28 +555,27 @@ async def compute_diamond(scan, cutoff):
         as_of = index.index[-1].date()
         market = await run_in_threadpool(filtered_regime, index)
         members = await run_in_threadpool(index_members, "sp500", int(clock() // 86400))
-        direction = {"long": "bullish", "short": "bearish", "neutral": "neutral"}[market["direction"]]
-        scan.append(json.dumps({"total": len(members), "market": {**market, "direction": direction}, "asOf": as_of.isoformat()})+"\n")
-        rows, failed, processed, eligible = [], 0, 0, 0
+        labels = {"long": "bullish", "short": "bearish", "neutral": "neutral"}
+        # A reversal guard changes confidence, not the underlying direction.
+        # A truly flat main trend has no directional candidates.
+        strong_trend = market["direction"] == "neutral" and market["original_direction"] in ("long", "short")
+        candidate_direction = market["original_direction"] if strong_trend else market["direction"]
+        selection_mode = "strong_trend" if strong_trend else "standard" if candidate_direction != "neutral" else "no_trend"
+        scan.append(json.dumps({"total": len(members), "market": {**market,
+            "direction": labels[market["direction"]], "candidate_direction": labels[candidate_direction],
+            "selection_mode": selection_mode}, "asOf": as_of.isoformat()})+"\n")
+        rows, failed, processed = [], 0, 0
         picked_history = {}
-        if market["direction"] != "neutral":
+        if candidate_direction != "neutral":
             for symbol, company in members:
                 try:
                     history = await run_in_threadpool(diamond_history, symbol, as_of)
                     if history.empty or history.index[-1].date() != as_of:
                         raise ValueError("Stale stock data")
-                    result = await run_in_threadpool(forecast, history, market["direction"])
+                    result = await run_in_threadpool(forecast, history, candidate_direction)
                     if result is not None:
-                        eligible += 1
-                        candidate = {"symbol": symbol, "company": company, "direction": direction, **result}
-                        # Keep only six charts, using exactly the history fed to the model.
-                        if len(rows) < 6 or (-candidate["probability"], symbol) < (-rows[-1]["probability"], rows[-1]["symbol"]):
-                            candidate["chart"] = daily_chart(history)
-                            picked_history[symbol] = history
-                            rows.append(candidate)
-                            rows.sort(key=lambda row: (-row["probability"], row["symbol"]))
-                            del rows[6:]
-                            picked_history = {r["symbol"]: picked_history[r["symbol"]] for r in rows}
+                        rows.append({"symbol": symbol, "company": company, "direction": labels[candidate_direction], **result})
+                        picked_history[symbol] = history
                 except Exception:
                     failed += 1
                 processed += 1
@@ -584,16 +583,18 @@ async def compute_diamond(scan, cutoff):
                     scan.append(json.dumps({"processed": processed, "failed": failed})+"\n")
             if failed > len(members)*.1:
                 raise ValueError("Insufficient data coverage: more than 10% of stocks could not be evaluated.")
-        rows.sort(key=lambda row: (-row["probability"], row["symbol"]))
-        # Only fit extra holding horizons for the final ranked six; preserve six-session ranking.
+        eligible = len(rows)
+        rows, pool_size = select_candidates(rows, strong_trend)
         for row in rows:
+            history = picked_history[row["symbol"]]
+            row["chart"] = daily_chart(history)
             try:
-                row["holdingPlan"] = await run_in_threadpool(holding_plan, picked_history[row["symbol"]], market["direction"], row["probability"])
+                row["holdingPlan"] = await run_in_threadpool(holding_plan, history, candidate_direction, row["probability"])
             except Exception:
                 logger.exception("Diamond holding plan unavailable for %s", row["symbol"])
                 row["holdingPlan"] = None
         scan.append(json.dumps({"complete": True, "processed": processed, "failed": failed,
-            "eligible": eligible, "picks": rows}, allow_nan=False)+"\n")
+            "eligible": eligible, "selectionPool": pool_size, "picks": rows}, allow_nan=False)+"\n")
         scan.expires_at = monotonic()+900
     except Exception as exc:
         logger.exception("Diamond scan failed")
@@ -660,3 +661,4 @@ def diamond_trend(inputs: DiamondTrendRequest, user: dict = Depends(verified_use
         raise
     except Exception:
         raise HTTPException(503, "Trend data unavailable. Try again.")
+
